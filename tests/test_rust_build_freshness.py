@@ -422,10 +422,12 @@ def test_real_build_script_tracks_directories_and_current_package_root(tmp_path:
     env = os.environ.copy()
     env["CARGO_TARGET_DIR"] = str(target)
     env["PYO3_PYTHON"] = sys.executable
-    command = [cargo, "run", "--release", "--offline", "--quiet", "--manifest-path", str(source / "Cargo.toml")]
+    cargo_args = ["--release", "--offline", "--quiet", "--manifest-path", str(source / "Cargo.toml")]
 
     def assert_current_digest() -> str:
-        result = subprocess.run(command, cwd=source, env=env, capture_output=True, text=True, check=False, timeout=300)
+        result = subprocess.run(
+            [cargo, "run", *cargo_args], cwd=source, env=env, capture_output=True, text=True, check=False, timeout=300
+        )
         assert result.returncode == 0, result.stdout + result.stderr
         digest = rust_source_digest(source)
         assert result.stdout.strip() == digest
@@ -443,8 +445,29 @@ def test_real_build_script_tracks_directories_and_current_package_root(tmp_path:
     alternate = tmp_path / "alternate"
     shutil.copytree(source, alternate)
     (alternate / "src/new.rs").write_bytes(b"// Only in the current package\n")
-    build_script_name = "build-script-build.exe" if os.name == "nt" else "build-script-build"
-    build_script = next((target / "release/build").glob(f"s2apler_freshness_probe-*/{build_script_name}"))
+    # Cargo 1.100 changed both the directory layout and the build script's filename.
+    # Ask Cargo for this crate's artifact, excluding dependency scripts and debug symbols.
+    artifacts = subprocess.run(
+        [cargo, "build", *cargo_args, "--message-format=json"],
+        cwd=source,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=300,
+    )
+    assert artifacts.returncode == 0, artifacts.stdout + artifacts.stderr
+    scripts = [
+        Path(filename)
+        for message in map(json.loads, artifacts.stdout.splitlines())
+        if message["reason"] == "compiler-artifact"
+        and message["target"]["kind"] == ["custom-build"]
+        and Path(message["target"]["src_path"]).samefile(source / "build.rs")
+        for filename in message["filenames"]
+        if Path(filename).suffix == (".exe" if os.name == "nt" else "")
+    ]
+    assert len(scripts) == 1, scripts
+    build_script = scripts[0]
     env["CARGO_MANIFEST_DIR"] = str(alternate)
     env["OUT_DIR"] = str(target / "release/build/direct/out")
     result = subprocess.run(
