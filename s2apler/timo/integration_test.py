@@ -438,11 +438,19 @@ class TestInterfaceIntegration(unittest.TestCase):
         cluster_predictions = container.predict_batch(instances)[0].prediction
 
         # the cluster seed requirement is fulfilled
-        self.assertEqual(
-            set(cluster_predictions["0"]), {"1448693640485408768", "3406298321", "3371683470", "3206548605"}
+        self.assertCountEqual(
+            cluster_predictions["0"], ["1448693640485408768", "3406298321", "3371683470", "3206548605"]
         )
-        # more expected results
-        self.assertEqual(set(cluster_predictions["1"]), {"1591643905", "2459452638", "2468186458"})
+        self.assertCountEqual(
+            [sorted(group) for label, group in cluster_predictions.items() if label != "0"],
+            [
+                ["1591643905", "2459452638", "2468186458"],
+                ["1584020597", "2083827223", "89302044"],
+                ["1669949856"],
+                ["1686584669"],
+                ["2122122327"],
+            ],
+        )
 
     def test__hgm_remains_separated(self, container):
         # Setup 2 HGM source papers with the same source id. They should merge.

@@ -25,10 +25,10 @@ classifiers = [
 ]
 
 dependencies = [
-    # s2and supplies the native LightGBM scorer and sets the numeric stack versions below.
-    "s2and==1.0.0b8",
+    # S2AND supplies the native LightGBM scorer. Published betas pin scikit-learn 1.9.0.
+    "s2and>=1.0.0b8,<1.1",
     "numpy>=2,<2.3",
-    "scikit-learn==1.9.0",
+    "scikit-learn>=1.9.0,<1.11",
     "text-unidecode==1.3",
     "hyperopt==0.3.0",
     "pandas>=2.2.2,<3",

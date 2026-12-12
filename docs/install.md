@@ -10,6 +10,15 @@
 The `s2apler` wheel includes the native extension `s2apler._s2apler_rust`. Installing a
 supported wheel needs no Rust compiler. Source installs compile the extension.
 
+S2APLER also uses S2AND's native LightGBM scorer. The package accepts S2AND from
+`1.0.0b8` through the `1.0.x` series, including the stable release. The checkout's
+`uv.lock` pins the tested version; a wheel install resolves against the available releases.
+If an older resolver skips pre-releases, explicitly request `s2and>=1.0.0b8,<1.1` alongside
+S2APLER. S2APLER still needs scikit-learn to load the production pickle and clone
+clustering estimators. The locked S2AND beta requires scikit-learn 1.9.0. With a
+newer S2AND that relaxes that pin, Python 3.11 can use 1.9.1 and Python 3.12–3.13
+can use 1.10.
+
 If you build from source, install OS prerequisites first.
 
 Ubuntu / Debian / WSL2:
