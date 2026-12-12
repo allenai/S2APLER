@@ -1,18 +1,21 @@
 from __future__ import annotations
 
 from s2apler.eval import b3_precision_recall_fscore
-from s2apler.featurizer import FeaturizationInfo, many_pairs_featurize
-from s2apler.data import PDData
-from s2apler.consts import LARGE_INTEGER, DEFAULT_CHUNK_SIZE
+from s2apler.featurizer import FeaturizationInfo, paper_featurizer
+from s2apler.data import PDData, _BlockConstraints, condensed_offsets
+from s2apler.consts import LARGE_INTEGER
+from s2apler.native_scorer import NativeLightGBMClassifier, _NativeBatchScorer, scoring_classifier
+from s2and.thread_config import resolve_n_jobs
 
-from typing import Dict, Optional, Any, Union, List, Tuple
+from typing import Dict, Optional, Any, Union, List, Tuple, Set, Iterator, cast
 from collections import defaultdict
 import warnings
 from functools import partial
+from itertools import chain, combinations
 from tqdm import tqdm
 import logging
 import copy
-import math
+import weakref
 
 import numpy as np
 from scipy.cluster.hierarchy import fcluster
@@ -28,6 +31,271 @@ from sklearn.exceptions import EfficiencyWarning
 
 logger = logging.getLogger("s2apler")
 
+_MAX_INFERENCE_PAIRS = 65_536
+
+# The paper order each live distance matrix from make_distance_matrices was built over, by
+# id(). predict reads a matrix by position, so it checks this order against its own.
+_MATRIX_PAPER_ORDER: Dict[int, Tuple[str, ...]] = {}
+
+
+def _remember_paper_order(distances: np.ndarray, papers: List[str]) -> None:
+    """Records the paper order of a distance matrix until the matrix is freed.
+
+    Parameters
+    ----------
+    distances: np.ndarray
+        the condensed distance matrix
+    papers: List[str]
+        the paper ids the matrix was built over, in order
+    """
+    key = id(distances)
+    _MATRIX_PAPER_ORDER[key] = tuple(papers)
+    # Drop the entry with the matrix, before another object can reuse its id.
+    weakref.finalize(distances, _MATRIX_PAPER_ORDER.pop, key, None)
+
+
+def _split_null_title_papers(
+    block_dict: Dict[str, List[str]], dataset: PDData
+) -> Tuple[Dict[str, List[str]], Dict[str, List[str]]]:
+    """Splits each block into titled papers, which the model clusters, and null-title papers.
+
+    Both lists are sorted by paper id. Average linkage breaks distance ties by input position, and
+    callers (Scholar builds requests from hash maps) don't fix an order, so sorting makes the
+    clusters a function of the papers alone. Precomputed distances must follow this order.
+
+    Parameters
+    ----------
+    block_dict: Dict[str, List[str]]
+        block key to paper ids
+    dataset: PDData
+        the dataset, which supplies each paper's title
+
+    Returns
+    -------
+    Dict[str, List[str]]: sorted titled paper ids per block, for blocks that have any
+    Dict[str, List[str]]: sorted null-title paper ids per block, for blocks that have any
+    """
+    titled: Dict[str, List[str]] = defaultdict(list)
+    null_titled: Dict[str, List[str]] = defaultdict(list)
+    for block_key, paper_ids in block_dict.items():
+        for paper_id in paper_ids:
+            title = dataset.papers[paper_id].title
+            if title is None or len(title) == 0:
+                null_titled[block_key].append(paper_id)
+            else:
+                titled[block_key].append(paper_id)
+    return (
+        {block_key: sorted(paper_ids) for block_key, paper_ids in titled.items()},
+        {block_key: sorted(paper_ids) for block_key, paper_ids in null_titled.items()},
+    )
+
+
+def _join_clusters_by_ids(
+    paper_ids: List[str],
+    labels: List[int],
+    dataset: PDData,
+    first_null_label: int,
+    join_titled: bool,
+    dont_merge_cluster_seeds: bool = True,
+) -> List[int]:
+    """Joins clusters whose papers share an identifier.
+
+    Titled papers join first, transitively, by union-find. That replaces an in-place label
+    remap that lost track of earlier joins and left clusters sharing an ID apart. Null-title
+    papers then join each other and attach to at most one titled cluster. They never bridge
+    two titled clusters: a title-less record often carries one item's DOI and a multi-item
+    PDF's hash, and bridging would merge distinct papers.
+
+    An arXiv id joins like any other identifier, across different published DOIs too. A
+    preprint, its conference paper and its journal version are one work to a reader.
+
+    Parameters
+    ----------
+    paper_ids: List[str]
+        papers in the block, titled papers first
+    labels: List[int]
+        cluster label for each paper; titled papers' labels are below first_null_label,
+        and each null-title paper has its own label from first_null_label up
+    dataset: PDData
+        the dataset, which supplies each paper's identifiers
+    first_null_label: int
+        the smallest label given to a null-title paper
+    join_titled: bool
+        whether titled clusters sharing an identifier join each other
+    dont_merge_cluster_seeds: bool
+        whether papers seeded into different "require" clusters stay apart, as in get_constraint
+
+    Returns
+    -------
+    List[int]: labels where each joined group takes its smallest label, and groups holding
+        only null-title papers are numbered from first_null_label in order of appearance
+    """
+    parent = {label: label for label in labels}
+    # A pair the cluster seeds disallow never joins, even through a shared identifier, so a
+    # split pinned by a seed stays split. Only seeds between papers of this block matter.
+    label_of = dict(zip(paper_ids, labels))
+    partners: Dict[str, List[str]] = {}
+    if dataset.cluster_seeds_disallow:
+        for paper_id, others in dataset._disallow_partners().items():
+            inside = [other for other in others if other in label_of]
+            if paper_id in label_of and inside:
+                partners[paper_id] = inside
+    seeded: Dict[int, List[str]] = defaultdict(list)
+    for paper_id in partners:
+        seeded[label_of[paper_id]].append(paper_id)
+    # get_constraint keeps papers of different "require" seeds apart; the join must too.
+    # Each group tracks the require seeds its papers carry.
+    require_seeds: Dict[int, Set[int]] = defaultdict(set)
+    if dont_merge_cluster_seeds:
+        for paper_id, label in label_of.items():
+            if paper_id in dataset.cluster_seeds_require:
+                require_seeds[label].add(dataset.cluster_seeds_require[paper_id])
+    constrained = bool(partners) or bool(require_seeds)
+
+    def find(label: int) -> int:
+        while parent[label] != label:
+            parent[label] = parent[parent[label]]
+            label = parent[label]
+        return label
+
+    def union(label_a: int, label_b: int, may_join_titled: bool):
+        root_a, root_b = find(label_a), find(label_b)
+        if root_a == root_b:
+            return
+        # A root below first_null_label means the group already holds a titled cluster.
+        if not may_join_titled and root_a < first_null_label and root_b < first_null_label:
+            return
+        if partners:
+            # Seeds are symmetric, so scanning the group with fewer seeded papers suffices.
+            fewer, more = sorted((root_a, root_b), key=lambda root: len(seeded.get(root, ())))
+            if any(find(label_of[other]) == more for paper_id in seeded.get(fewer, ()) for other in partners[paper_id]):
+                return
+        seeds_a, seeds_b = require_seeds.get(root_a), require_seeds.get(root_b)
+        if seeds_a and seeds_b and len(seeds_a | seeds_b) > 1:
+            return
+        kept, merged = min(root_a, root_b), max(root_a, root_b)
+        parent[merged] = kept
+        if merged in seeded:
+            seeded[kept].extend(seeded.pop(merged))
+        if merged in require_seeds:
+            require_seeds[kept] |= require_seeds.pop(merged)
+
+    # A join refused by a seed leaves several groups behind one key. Then try each, so a
+    # paper the first group refuses can still join another. Without seeds, retrying cannot
+    # change the result: a refused join means both groups hold titled clusters, as does
+    # every other group left behind the key.
+    groups_for_key: Dict[Tuple[str, str], List[int]] = {}
+    for paper_id, label in zip(paper_ids, labels):
+        is_titled = label < first_null_label
+        for key in dataset.id_merge_keys(paper_id):
+            earlier = groups_for_key.get(key, [])
+            for other in earlier:
+                union(other, label, may_join_titled=join_titled and is_titled)
+            if constrained:
+                groups_for_key[key] = list(dict.fromkeys(find(group) for group in [*earlier, label]))
+            elif not earlier:
+                groups_for_key[key] = [label]
+
+    # Number null-only groups consecutively, as before, so unchanged clusters keep their keys.
+    renumbered: Dict[int, int] = {}
+    joined = []
+    for label in labels:
+        root = find(label)
+        if root >= first_null_label:
+            root = renumbered.setdefault(root, first_null_label + len(renumbered))
+        joined.append(root)
+    return joined
+
+
+def _supervision_by_block(
+    block_dict: Dict[str, List[str]], partial_supervision: Dict[Tuple[str, str], Union[int, float]]
+) -> Dict[str, Tuple[np.ndarray, np.ndarray]]:
+    """Places partial supervision into blocks once, as condensed offsets and values.
+
+    distance_matrix_helper checks a pair in block order before the reverse order, so an entry
+    given in block order wins over one given in reverse.
+
+    Parameters
+    ----------
+    block_dict: Dict
+        block key to paper ids
+    partial_supervision: Dict
+        (paper id, paper id) to the value to use for that pair
+
+    Returns
+    -------
+    Dict: block key to (offsets, values) for the blocks with any supervised pair
+    """
+    if not partial_supervision:
+        return {}
+    places: Dict[str, List[Tuple[str, int]]] = defaultdict(list)
+    for block_key, papers in block_dict.items():
+        for k, paper_id in enumerate(papers):
+            places[paper_id].append((block_key, k))
+    found: Dict[str, Dict[int, Union[int, float]]] = defaultdict(dict)
+    for in_block_order in (False, True):
+        for (paper_a, paper_b), value in partial_supervision.items():
+            for block_key, i in places.get(paper_a, ()):
+                for other_key, j in places.get(paper_b, ()):
+                    if other_key != block_key or i == j or (i < j) != in_block_order:
+                        continue
+                    n = len(block_dict[block_key])
+                    found[block_key][int(condensed_offsets(np.array(min(i, j)), np.array(max(i, j)), n))] = value
+    return {
+        block_key: (np.fromiter(entries, dtype=np.int64), np.array(list(entries.values()), dtype=float))
+        for block_key, entries in found.items()
+    }
+
+
+def _condensed_pair_chunks(n: int, max_pairs: int):
+    """Yields an n-paper block's pairs in condensed order, a few rows of the matrix at a time.
+
+    Parameters
+    ----------
+    n: int
+        the number of papers in the block
+    max_pairs: int
+        the most pairs to yield at once, including within a single row
+
+    Yields
+    ------
+    (left, right, first_offset): paper indices of each pair, and the first pair's offset
+    """
+    row_ends = np.cumsum(np.arange(n - 1, 0, -1, dtype=np.int64))
+    total = n * (n - 1) // 2
+    for start in range(0, total, max_pairs):
+        offsets = np.arange(start, min(start + max_pairs, total), dtype=np.int64)
+        left = row_ends.searchsorted(offsets, side="right")
+        right = n - (row_ends[left] - offsets)
+        yield left, right, start
+
+
+class _PairScorer:
+    """Pack papers lazily once per prediction and score bounded batches by position."""
+
+    def __init__(self, clusterer: Clusterer, dataset: PDData, paper_ids: List[str]):
+        requested = clusterer.batch_size if clusterer.batch_size > 0 else _MAX_INFERENCE_PAIRS
+        self.batch_size = min(requested, _MAX_INFERENCE_PAIRS)
+        self.clusterer = clusterer
+        self.dataset = dataset
+        self.paper_ids = paper_ids
+        self.num_threads = resolve_n_jobs(clusterer.n_jobs) if clusterer.n_jobs != 0 else 1
+        self.featurizer = None
+        self.scorer: Any = None
+
+    def score(self, left: np.ndarray, right: np.ndarray) -> np.ndarray:
+        """Return full-precision P(not the same) for the unconstrained pairs."""
+        if self.featurizer is None:
+            self.featurizer = paper_featurizer(self.dataset.papers, self.paper_ids)
+            self.scorer = self.clusterer._scorer(self.clusterer.classifier)
+            if type(self.scorer) is NativeLightGBMClassifier:
+                self.scorer = _NativeBatchScorer(self.scorer, self.batch_size)
+        features = self.featurizer.featurize(left, right, num_threads=self.num_threads)
+        indices = self.clusterer.featurizer_info.indices_to_use
+        if indices != list(range(features.shape[1])):
+            features = np.take(features, indices, axis=1)
+        return self.scorer.predict_proba(features)[:, 0]
+
 
 class Clusterer:
     """
@@ -41,7 +309,7 @@ class Clusterer:
         val_blocks_size: int
             How many blocks to use during hyperparam optimization.
             Defaults to None, which uses all of them.
-        cluster_model: sklearn compatible model
+        cluster_model: FastCluster
             Clusterer model
             Defaults to None, which uses FastCluster with average linking.
         search_space: Dict
@@ -51,23 +319,16 @@ class Clusterer:
             Number of hyperparameter evaluations
         n_jobs: int
             Parallelize each clusterer this many ways
-        use_cache: bool
-            Whether to use the cache when making distance matrices
         use_default_constraints_as_supervision: bool
             Whether to use the default constraints when constructing the distance matrices.
             These are high precision and can save a lot of compute/time.
         random_state: int
             Random state
-        nameless_classifier: sklearn compatible model
-            A second classifier which uses pairwise features excluding all name information, and
-            whose predictions are averaged with the main classifier. Won't be used if None
-        nameless_featurizer_info: FeaturizationInfo
-            The FeaturizationInfo for the second classifier. Won't be used if None
         dont_merge_cluster_seeds: bool
             this flag controls whether to use cluster seeds to enforce "dont merge"
             as well as "must merge" constraints
         batch_size: int
-            batch size for featurization, lower means less memory, but slower
+            upper bound for inference pairs per batch; capped internally to limit peak memory
     """
 
     def __init__(
@@ -75,33 +336,32 @@ class Clusterer:
         featurizer_info: FeaturizationInfo,
         classifier: Any,
         val_blocks_size: Optional[int] = None,
-        cluster_model: Optional[Any] = None,
+        cluster_model: Optional[FastCluster] = None,
         search_space: Optional[Dict[str, Any]] = None,
         n_iter: int = 25,
         n_jobs: int = 16,
-        use_cache: bool = False,
+        # Keyword-only: removed parameters used to sit here, so old positional calls must fail.
+        *,
         use_default_constraints_as_supervision: bool = True,
         random_state: int = 42,
-        nameless_classifier: Optional[Any] = None,
-        nameless_featurizer_info: Optional[FeaturizationInfo] = None,
         dont_merge_cluster_seeds: bool = True,
         batch_size: int = 1000000,
     ):
         self.featurizer_info = featurizer_info
-        self.nameless_featurizer_info = nameless_featurizer_info
         self.classifier = copy.deepcopy(classifier)
-        self.nameless_classifier = copy.deepcopy(nameless_classifier)
         self.val_blocks_size = val_blocks_size
         self.n_iter = n_iter
         self.n_jobs = n_jobs
         self.random_state = random_state
-        self.use_cache = use_cache
         self.use_default_constraints_as_supervision = use_default_constraints_as_supervision
         self.dont_merge_cluster_seeds = dont_merge_cluster_seeds
         if cluster_model is None:
             self.cluster_model = FastCluster(linkage="average")
-        else:
+        elif isinstance(cluster_model, FastCluster):
             self.cluster_model = copy.deepcopy(cluster_model)
+        else:
+            # Distances are built as condensed vectors, which only FastCluster reads.
+            raise TypeError(f"cluster_model must be a FastCluster, got {type(cluster_model).__name__}")
 
         if search_space is None:
             self.search_space = {"eps": hp.uniform("eps", 0.2, 0.8)}
@@ -111,6 +371,22 @@ class Clusterer:
         self.hyperopt_trials_store: Optional[Union[Trials, List[Trials]]] = None
         self.best_params: Optional[Dict[Any, Any]] = None
         self.batch_size = batch_size
+
+    def _scorer(self, classifier: Any) -> Any:
+        """Returns what scores pairs for `classifier`: the native booster when it is exact.
+
+        Parameters
+        ----------
+        classifier: Any
+            the pairwise classifier
+
+        Returns
+        -------
+        Any: an object with `predict_proba`
+        """
+        # n_jobs below 1 follows scikit-learn (-1 is all CPUs); 0 runs on one thread.
+        num_threads = resolve_n_jobs(self.n_jobs) if self.n_jobs != 0 else 1
+        return scoring_classifier(classifier, num_threads)
 
     @staticmethod
     def filter_blocks(block_dict: Dict[str, List[str]], num_to_keep: Optional[int] = None) -> Dict[str, List[str]]:
@@ -167,7 +443,7 @@ class Clusterer:
         yields pairs of ((paper id 1, paper id 2, label), index pair into the distance matrix, block key)
         """
         for block_key, papers in block_dict.items():
-            for i, j in zip(*np.triu_indices(len(papers), k=1)):
+            for i, j in combinations(range(len(papers)), 2):
                 # subtracting LARGE_INTEGER so many_pairs_featurize knows not to make features
                 label = np.nan
                 if (papers[i], papers[j]) in partial_supervision:
@@ -193,11 +469,14 @@ class Clusterer:
         partial_supervision: Dict[Tuple[str, str], Union[int, float]] = {},
         disable_tqdm: bool = False,
         incremental_dont_use_cluster_seeds: bool = False,
-    ) -> Dict[str, np.array]:
+    ) -> Dict[str, np.ndarray]:
         """
         Creates the distance matrices for the input blocks.
-        Note: This function is much more complicated than it needs to be in an
-        effort to reduce its memory footprint
+
+        Pairs are handled as arrays, not one Python object each: constraints are encoded
+        once per block, the native featurizer takes pair positions, and at most
+        min(batch_size, 65_536) pairs are scored at a time. The distances are the same as
+        building each pair with distance_matrix_helper, which stays as the reference.
 
         Parameters
         ----------
@@ -217,125 +496,135 @@ class Clusterer:
         Dict: the distance matrix dictionary, keyed by block key
         """
         logger.debug(f"Making {len(block_dict)} distance matrices")
-        logger.debug("Initializing pairwise_probas")
-        # initialize pairwise_probas with correctly size arrays
-        pairwise_probas = {}
-        num_pairs = 0
-        for block_key, paper_ids in block_dict.items():
-            block_size = len(paper_ids)
-            num_pairs += int(block_size * (block_size - 1) / 2)
-            if isinstance(self.cluster_model, FastCluster):
-                # flattened pdist style
-                pairwise_proba = np.zeros(int(block_size * (block_size - 1) / 2), dtype=np.float16)
+        paper_ids = list(dict.fromkeys(paper_id for papers in block_dict.values() for paper_id in papers))
+        position = {paper_id: i for i, paper_id in enumerate(paper_ids)}
+        scorer = _PairScorer(self, dataset, paper_ids)
+        # Scored pairs wait here until a batch is full: (distances, offsets, left, right).
+        pending: List[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
+        pending_count = 0
+
+        def score_pending():
+            nonlocal pending_count
+            if len(pending) == 1:
+                _, _, left, right = pending[0]
             else:
-                pairwise_proba = np.zeros((block_size, block_size), dtype=np.float16)
-            pairwise_probas[block_key] = pairwise_proba
+                left = np.concatenate([item[2] for item in pending])
+                right = np.concatenate([item[3] for item in pending])
+            probabilities = scorer.score(left, right)
+            start = 0
+            for distances, offsets, _, _ in pending:
+                distances[offsets] = probabilities[start : start + len(offsets)]
+                start += len(offsets)
+            pending.clear()
+            pending_count = 0
 
-        logger.debug("Pairwise probas initialized, starting making all pairs")
-
-        # featurize and predict in batches
-        helper_output = self.distance_matrix_helper(
-            block_dict,
-            dataset,
-            partial_supervision,
-            incremental_dont_use_cluster_seeds=incremental_dont_use_cluster_seeds,
-        )
-
-        prev_block_key = ""
-        batch_num = 0
-        num_batches = math.ceil(num_pairs / self.batch_size)
-        while True:
-            logger.debug(f"Featurizing batch {batch_num}/{num_batches}")
-            count = 0
-            pairs = []
-            indices = []
-            blocks = []
-            logger.debug("Getting constraints")
-            # iterate over a batch_size number of pairs
-            for item in helper_output:
-                pairs.append(item[0])
-                indices.append(item[1])
-                blocks.append(item[2])
-                count += 1
-                if count == self.batch_size:
-                    break
-
-            if len(pairs) == 0:
-                break
-
-            batch_features, _, batch_nameless_features = many_pairs_featurize(
-                pairs,
-                dataset,
-                self.featurizer_info,
-                self.n_jobs,
-                use_cache=self.use_cache,
-                chunk_size=DEFAULT_CHUNK_SIZE,
-                nameless_featurizer_info=self.nameless_featurizer_info,
-            )
-            # get predictions where there isn't partial supervision
-            # and fill the rest with partial supervision
-            # undoing the offset by LARGE_INTEGER from above
-            logger.debug("Making predict flags")
-            batch_labels = np.array([i[2] for i in pairs])
-            predict_flag = np.isnan(batch_labels)
-            not_predict_flag = ~predict_flag
-            batch_predictions = np.zeros(len(batch_features))
-            # index 0 is p(not the same)
-            logger.debug("Pairwise classification")
-            if np.any(predict_flag):
-                if self.nameless_classifier is not None:
-                    batch_predictions[predict_flag] = (
-                        self.classifier.predict_proba(batch_features[predict_flag, :])[:, 0]
-                        + self.nameless_classifier.predict_proba(
-                            batch_nameless_features[predict_flag, :]  # type: ignore
-                        )[:, 0]
-                    ) / 2
-                else:
-                    batch_predictions[predict_flag] = self.classifier.predict_proba(batch_features[predict_flag, :])[
-                        :, 0
-                    ]
-            if np.any(not_predict_flag):
-                batch_predictions[not_predict_flag] = batch_labels[not_predict_flag] + LARGE_INTEGER
-
-            logger.debug("Starting to make matrices")
-            for within_batch_index, prediction in tqdm(
-                enumerate(batch_predictions),
-                total=len(batch_predictions),
-                desc="Writing matrices",
-                disable=disable_tqdm,
-            ):
-                block_key = blocks[within_batch_index]
-                if block_key != prev_block_key:
-                    block_key_start_index = blocks.index(block_key) + (batch_num * self.batch_size)
-                    pairwise_proba = pairwise_probas[block_key]
-
-                if isinstance(self.cluster_model, FastCluster):
-                    index = (batch_num * self.batch_size + within_batch_index) - block_key_start_index
-
-                    pairwise_proba[index] = prediction
-                else:
-                    i, j = indices[within_batch_index]
-                    pairwise_proba[i, j] = prediction
-
-                prev_block_key = block_key
-
-            if count < self.batch_size:
-                break
-
-            batch_num += 1
-
-        if not isinstance(self.cluster_model, FastCluster):
-            for pairwise_proba in pairwise_probas.values():
-                pairwise_proba += pairwise_proba.T
-                np.fill_diagonal(pairwise_proba, 0)
+        supervision = _supervision_by_block(block_dict, partial_supervision)
+        distance_matrices = {}
+        for block_key, papers in tqdm(block_dict.items(), desc="Making distance matrices", disable=disable_tqdm):
+            n = len(papers)
+            # flattened pdist style
+            distances = np.zeros(n * (n - 1) // 2, dtype=np.float16)
+            distance_matrices[block_key] = distances
+            _remember_paper_order(distances, papers)
+            if n < 2:
+                continue
+            constraints = None
+            if self.use_default_constraints_as_supervision and type(dataset) is PDData:
+                constraints = _BlockConstraints(dataset, papers)
+                if block_key not in supervision and constraints.all_required(self.dont_merge_cluster_seeds):
+                    continue
+            block_positions = np.array([position[paper_id] for paper_id in papers], dtype=np.uint32)
+            for left, right, first_offset in _condensed_pair_chunks(n, scorer.batch_size):
+                labels = self._pair_labels(
+                    papers,
+                    left,
+                    right,
+                    first_offset,
+                    dataset,
+                    supervision.get(block_key),
+                    incremental_dont_use_cluster_seeds,
+                    constraints,
+                )
+                fixed = ~np.isnan(labels)
+                # The same arithmetic as the per-pair path, which offset labels by LARGE_INTEGER.
+                chunk = distances[first_offset : first_offset + len(left)]
+                chunk[fixed] = (labels[fixed] - LARGE_INTEGER) + LARGE_INTEGER
+                scored = np.flatnonzero(~fixed)
+                if not len(scored):
+                    continue
+                if pending_count + len(scored) > scorer.batch_size:
+                    score_pending()
+                pending.append((chunk, scored, block_positions[left[scored]], block_positions[right[scored]]))
+                pending_count += len(scored)
+                if pending_count == scorer.batch_size:
+                    score_pending()
+        if pending:
+            score_pending()
 
         logger.debug(f"{len(block_dict)} distance matrices made")
-        return pairwise_probas
+        return distance_matrices
+
+    def _pair_labels(
+        self,
+        papers: List[str],
+        left: np.ndarray,
+        right: np.ndarray,
+        first_offset: int,
+        dataset: PDData,
+        supervision: Optional[Tuple[np.ndarray, np.ndarray]],
+        incremental_dont_use_cluster_seeds: bool,
+        constraints: Optional[_BlockConstraints],
+    ) -> np.ndarray:
+        """Labels for pairs of one block, as distance_matrix_helper gives them, without its offset.
+
+        Parameters
+        ----------
+        papers: List[str]
+            the block's paper ids
+        left: np.ndarray
+            the first paper of each pair, as an index into papers
+        right: np.ndarray
+            the second paper of each pair
+        first_offset: int
+            the condensed offset of the first pair
+        dataset: PDData
+            the dataset
+        supervision: Tuple[np.ndarray, np.ndarray]
+            the block's partial supervision from _supervision_by_block, or None
+        incremental_dont_use_cluster_seeds: bool
+            whether to ignore the dataset's cluster seeds
+        constraints: _BlockConstraints
+            precomputed rules for a standard PDData block
+
+        Returns
+        -------
+        np.ndarray: each pair's partial supervision or constraint value, NaN where neither applies
+        """
+        if constraints is not None:
+            labels = constraints.values(left, right, self.dont_merge_cluster_seeds, incremental_dont_use_cluster_seeds)
+        elif self.use_default_constraints_as_supervision:
+            labels = dataset.constraint_values(
+                papers,
+                left,
+                right,
+                first_offset,
+                dont_merge_cluster_seeds=self.dont_merge_cluster_seeds,
+                incremental_dont_use_cluster_seeds=incremental_dont_use_cluster_seeds,
+                pair_rules=dataset.block_pair_rules(papers),
+            )
+        else:
+            labels = np.full(len(left), np.nan)
+        if supervision is not None:
+            # Partial supervision overrides constraints.
+            offsets, values = supervision
+            in_chunk = (offsets >= first_offset) & (offsets < first_offset + len(labels))
+            labels[offsets[in_chunk] - first_offset] = values[in_chunk]
+        return labels
 
     def fit(
         self,
         datasets: Union[PDData, List[PDData]],
-        val_dists_precomputed: Dict[str, Dict[str, np.array]] = None,
+        val_dists_precomputed: Optional[Dict[str, Dict[str, np.ndarray]]] = None,
         metric_for_hyperopt: str = "b3",
     ) -> Clusterer:
         """
@@ -346,7 +635,8 @@ class Clusterer:
         datasets: List[PDData]
             the list of datasets to use for validations
         val_dists_precomputed: Dict
-            precomputed distance matrices
+            precomputed distance matrices by dataset name, over each validation block's titled
+            papers sorted by id, as predict reads them; a matrix in another order is misread
         metric_for_hyperopt: string
             the metric to use for hyperparamter optimization
 
@@ -364,13 +654,8 @@ class Clusterer:
         weights = []
         for dataset in datasets:
             # blocks
-            train_block_dict, val_block_dict, _ = dataset.split_cluster_papers()
-            # incremental setting uses all the paper_ids in train and val
-            # block-wise split uses only validation set for building the clustering model
-            if dataset.unit_of_data_split == "time" or dataset.unit_of_data_split == "papers":
-                for block_key, paper_ids in train_block_dict.items():
-                    if block_key in val_block_dict:
-                        val_block_dict[block_key].extend(paper_ids)
+            # the block-wise split uses only the validation blocks to fit the clustering model
+            _, val_block_dict, _ = dataset.split_cluster_papers()
 
             # we don't need val blocks with only a single element
             val_block_dict = self.filter_blocks(val_block_dict, self.val_blocks_size)
@@ -382,7 +667,9 @@ class Clusterer:
 
             # distance matrix
             if val_dists_precomputed is None:
-                val_dists = self.make_distance_matrices(val_block_dict, dataset)
+                # predict clusters titled papers only, so its distances must cover exactly those.
+                titled_val_block_dict, _ = _split_null_title_papers(val_block_dict, dataset)
+                val_dists = self.make_distance_matrices(titled_val_block_dict, dataset)
             else:
                 val_dists = val_dists_precomputed[dataset.name]
             val_dists_list.append(val_dists)
@@ -394,10 +681,11 @@ class Clusterer:
             self.set_params(params)
             f1s = []
             ratios = []
-            for val_block_dict, val_cluster_to_papers, val_dists in zip(
-                val_block_dict_list, val_cluster_to_papers_list, val_dists_list
+            for dataset, val_block_dict, val_cluster_to_papers, val_dists in zip(
+                datasets, val_block_dict_list, val_cluster_to_papers_list, val_dists_list
             ):
-                pred_clusters, _ = self.predict(val_block_dict, dataset=None, dists=val_dists)
+                # predict reads paper titles to set aside null-title papers, so it needs the dataset.
+                pred_clusters, _ = self.predict(val_block_dict, dataset=dataset, dists=val_dists)
                 (
                     _,
                     _,
@@ -421,7 +709,8 @@ class Clusterer:
             algo=partial(tpe.suggest, n_startup_jobs=5),
             max_evals=self.n_iter,
             trials=self.hyperopt_trials_store,
-            rstate=np.random.RandomState(self.random_state),
+            # hyperopt calls rstate.integers, which only numpy Generators have.
+            rstate=np.random.default_rng(self.random_state),
         )
         # hyperopt has some problems with hp.choice so we need to do this:
         best_params = space_eval(self.search_space, self.hyperopt_trials_store.argmin)
@@ -457,7 +746,7 @@ class Clusterer:
         self,
         block_dict: Dict[str, List[str]],
         dataset: PDData,
-        dists: Optional[Dict[str, np.array]] = None,
+        dists: Optional[Dict[str, np.ndarray]] = None,
         cluster_model_params: Optional[Dict[str, Any]] = None,
         partial_supervision: Dict[Tuple[str, str], Union[int, float]] = {},
         use_s2_clusters: bool = False,
@@ -473,7 +762,7 @@ class Clusterer:
         dataset: PDData
             the dataset
         dists: Dict
-            (optional) precomputed distance matrices
+            (optional) precomputed distance matrices, over each block's titled papers sorted by id
         cluster_model_params: Dict
             params to set on the cluster model
         partial_supervision: Dict
@@ -502,16 +791,8 @@ class Clusterer:
             return dict(pred_clusters), dists
 
         # we need to remove all the null titles from the block_dict and then reattach them later
-        block_dict_no_null_titles = defaultdict(list)
-        block_dict_null_titles = defaultdict(list)
-        for block_key, paper_ids in block_dict.items():
-            for paper_id in paper_ids:
-                title = dataset.papers[paper_id].title
-                if title is None or len(title) == 0:
-                    block_dict_null_titles[block_key].append(paper_id)
-                else:
-                    block_dict_no_null_titles[block_key].append(paper_id)
-        block_dict = dict(block_dict_no_null_titles)
+        block_dict_no_null_titles, block_dict_null_titles = _split_null_title_papers(block_dict, dataset)
+        block_dict = block_dict_no_null_titles
 
         if dists is None:
             dists = self.make_distance_matrices(
@@ -521,93 +802,104 @@ class Clusterer:
                 incremental_dont_use_cluster_seeds=incremental_dont_use_cluster_seeds,
             )
 
-        for block_key in block_dict.keys():
-            if block_key in dists and len(block_dict[block_key]) > 1:
+        # Walk every input block, not just blocks with titled papers: a block whose papers all
+        # lack titles used to vanish from the output.
+        all_block_keys = list(dict.fromkeys(list(block_dict_no_null_titles) + list(block_dict_null_titles)))
+        for block_key in all_block_keys:
+            titled_paper_ids = block_dict.get(block_key, [])
+            if len(titled_paper_ids) > 1:
+                if block_key not in dists:
+                    raise ValueError(f"No distance matrix for block {block_key!r} with {len(titled_paper_ids)} papers")
+                # Distances are read by position, so a matrix built over other papers mislabels silently.
+                n = len(titled_paper_ids)
+                expected_shape = (n * (n - 1) // 2,)
+                if dists[block_key].shape != expected_shape:
+                    raise ValueError(
+                        f"Distance matrix for block {block_key!r} has shape {dists[block_key].shape}, "
+                        f"expected {expected_shape} for its {n} titled papers"
+                    )
+                # A matrix from make_distance_matrices over the caller's own order has the right
+                # shape, yet pairs each distance with the wrong papers.
+                built_over = _MATRIX_PAPER_ORDER.get(id(dists[block_key]))
+                if built_over is not None and list(built_over) != titled_paper_ids:
+                    raise ValueError(
+                        f"Distance matrix for block {block_key!r} was built over another paper order. "
+                        "Build it over the block's titled papers sorted by id, or let predict build it."
+                    )
                 cluster_model = self.set_params(cluster_model_params, clone_flag=True)
-                with warnings.catch_warnings():
-                    # annoying sparse matrix not sorted warning
-                    warnings.simplefilter("ignore", category=EfficiencyWarning)
-                    cluster_model.fit(dists[block_key])
-                labels = cluster_model.labels_
-                # in HDBSCAN the labels of -1 are actually "outliers"
-                # each of these gets its own label starting at
-                # max label + 1 and going up
-                max_label = labels.max()
-                negative_one_label_locations = np.where(labels == -1)[0]
-                for i, loc in enumerate(negative_one_label_locations):
-                    labels[loc] = max_label + 1 + i
-
-                if self.use_default_constraints_as_supervision:
-                    # at this point it is possible that clusters that have overlapping
-                    # dois, pdf_hashes or pmids are STILL not joined together
-                    # due to the 0 enforced distance not being enough to outweigh
-                    # a lot of large distances. so we manually go through the clusters
-                    # find which ones overlap according to ANY of the ids, and join them
-                    inverse_id_map = defaultdict(list)
-                    for paper_id, label in zip(block_dict[block_key], labels):
-                        if dataset.papers[paper_id].doi is not None:
-                            inverse_id_map[dataset.papers[paper_id].doi].append(label)
-                        if dataset.papers[paper_id].pdf_hash is not None:
-                            inverse_id_map[dataset.papers[paper_id].pdf_hash].append(label)
-                        if dataset.papers[paper_id].pmid is not None:
-                            inverse_id_map[dataset.papers[paper_id].pmid].append(label)
-
-                    # now join any clusters that have overlapping ids
-                    # this is a tad tricky because as we merge clusters, we need to
-                    # keep track of where they are going
-                    to_join_sets = [sorted(val) for val in inverse_id_map.values() if len(val) > 1]
-                    mapped_labels = {label: label for label in labels}
-                    labels = np.array(labels)
-                    for join_set in to_join_sets:
-                        for other_label in join_set[1:]:
-                            labels[labels == mapped_labels[other_label]] = mapped_labels[join_set[0]]
-                            mapped_labels[other_label] = mapped_labels[join_set[0]]
-                    labels = list(labels)
+                distances = dists[block_key]
+                if (
+                    type(cluster_model) is FastCluster
+                    and cluster_model.linkage == "average"
+                    and not cluster_model.input_as_observation_matrix
+                    and cluster_model.eps >= 0
+                    and distances.dtype == np.float16
+                    and distances.flags.c_contiguous
+                    and not distances.view(np.uint8).any()
+                ):
+                    labels = [1] * n
+                else:
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore", category=EfficiencyWarning)
+                        cluster_model.fit(distances)
+                    labels = [int(label) for label in cluster_model.labels_]
             else:
-                labels = [0]
-                max_label = 0
+                labels = [0] * len(titled_paper_ids)
 
-            # now we can rejoin the null titles based only on the ids
-            paper_ids_for_nulls = block_dict_null_titles.get(block_key, [])
-            if len(paper_ids_for_nulls) > 0:
-                # first we compute a map from various ids to the labels
-                # have to do this again because we reassigned labels above
-                # when joining clusters based on IDs
-                inverse_id_map = defaultdict(list)
-                for paper_id, label in zip(block_dict[block_key], labels):
-                    if dataset.papers[paper_id].doi is not None:
-                        inverse_id_map[dataset.papers[paper_id].doi].append(label)
-                    if dataset.papers[paper_id].pdf_hash is not None:
-                        inverse_id_map[dataset.papers[paper_id].pdf_hash].append(label)
-                    if dataset.papers[paper_id].pmid is not None:
-                        inverse_id_map[dataset.papers[paper_id].pmid].append(label)
+            # Null-title papers skip the model; each starts as a singleton and joins others by ID.
+            null_title_paper_ids = block_dict_null_titles.get(block_key, [])
+            next_label = max(labels, default=-1) + 1
+            paper_ids_for_block = titled_paper_ids + null_title_paper_ids
+            labels = labels + list(range(next_label, next_label + len(null_title_paper_ids)))
 
-                labels_for_nulls = []
-                for paper_id in paper_ids_for_nulls:
-                    # look up each of the ids of the null title papers in the inverse_id_map
-                    # and assign them the label of the first one we find
-                    doi = dataset.papers[paper_id].doi
-                    pmid = dataset.papers[paper_id].pmid
-                    pdf_hash = dataset.papers[paper_id].pdf_hash
-                    if doi is not None and doi in inverse_id_map:
-                        labels_for_nulls.append(inverse_id_map[doi][0])
-                    elif pmid is not None and pmid in inverse_id_map:
-                        labels_for_nulls.append(inverse_id_map[pmid][0])
-                    elif pdf_hash is not None and pdf_hash in inverse_id_map:
-                        labels_for_nulls.append(inverse_id_map[pdf_hash][0])
-                    else:
-                        max_label += 1
-                        labels_for_nulls.append(max_label)
-
-                paper_ids_for_block = block_dict[block_key] + paper_ids_for_nulls
-                labels = labels + labels_for_nulls
-            else:
-                paper_ids_for_block = block_dict[block_key]
+            # The enforced 0 distance can lose to many large distances under average linkage,
+            # so clusters sharing a DOI, PMID, usable pdf_hash or arXiv id are joined explicitly here.
+            labels = _join_clusters_by_ids(
+                paper_ids_for_block,
+                labels,
+                dataset,
+                first_null_label=next_label,
+                join_titled=self.use_default_constraints_as_supervision,
+                dont_merge_cluster_seeds=self.dont_merge_cluster_seeds,
+            )
 
             for paper_id, label in zip(paper_ids_for_block, labels):
                 pred_clusters[str(block_key) + "_" + str(label)].append(paper_id)
 
         return dict(pred_clusters), dists
+
+    def _incremental_distances(self, dataset: PDData, unassigned: List[str], seeds: List[str]) -> Iterator[np.ndarray]:
+        """Score the new-paper by seed rectangle in row order, even when a row spans batches."""
+        paper_ids = unassigned + seeds
+        scorer = _PairScorer(self, dataset, paper_ids)
+        constraints = None
+        if self.use_default_constraints_as_supervision and type(dataset) is PDData:
+            constraints = _BlockConstraints(dataset, paper_ids)
+        total = len(unassigned) * len(seeds)
+        for start in range(0, total, scorer.batch_size):
+            offsets = np.arange(start, min(start + scorer.batch_size, total), dtype=np.int64)
+            left, right = np.divmod(offsets, len(seeds))
+            right += len(unassigned)
+            if constraints is not None:
+                distances = constraints.values(left, right, self.dont_merge_cluster_seeds)
+            elif self.use_default_constraints_as_supervision:
+                distances = np.fromiter(
+                    (
+                        dataset.get_constraint(
+                            paper_ids[row], paper_ids[column], dont_merge_cluster_seeds=self.dont_merge_cluster_seeds
+                        )
+                        for row, column in zip(left, right)
+                    ),
+                    dtype=float,
+                    count=len(left),
+                )
+            else:
+                distances = np.full(len(left), np.nan)
+            unknown = np.isnan(distances)
+            distances[~unknown] = (distances[~unknown] - LARGE_INTEGER) + LARGE_INTEGER
+            if unknown.any():
+                distances[unknown] = scorer.score(left[unknown].astype(np.uint32), right[unknown].astype(np.uint32))
+            yield distances
 
     def predict_incremental(self, block_papers: List[str], dataset: PDData):
         """
@@ -621,9 +913,8 @@ class Clusterer:
         S2APLER would divide it into clusters. Mentions are incrementally added to these new subclusters,
         then reassembled to restore the complete claimed profile when S2APLER returns results.
 
-        Currently this would be useful in the following situation. We have a massive block, for which we want
-        to cluster a small number of new papers into (block size * number of new papers should be less
-        than the normal batch size).
+        Comparisons to the existing seeds are streamed in bounded batches. Only the current
+        paper's cluster averages are retained, at full precision and in seed insertion order.
 
         Note: this function was designed to work on a single block at a time.
 
@@ -639,7 +930,7 @@ class Clusterer:
         Dict: the predicted clusters
         """
         recluster_map = {}
-        cluster_seeds_require = copy.deepcopy(dataset.cluster_seeds_require)
+        cluster_seeds_require: Dict[str, Union[int, str]] = dict(dataset.cluster_seeds_require)
         if dataset.altered_cluster_papers is not None:
             altered_cluster_nums = set(
                 dataset.cluster_seeds_require[altered_paper_id] for altered_paper_id in dataset.altered_cluster_papers
@@ -668,82 +959,26 @@ class Clusterer:
                             new_cluster_num = str(altered_cluster_num) + f"_{i}"
                             recluster_map[new_cluster_num] = altered_cluster_num
                             for reclustered_papers_id in new_cluster_of_papers:
-                                cluster_seeds_require[reclustered_papers_id] = new_cluster_num  # type: ignore
-
-        all_pairs = []
-        for possibly_unassigned_paper in block_papers:
-            if possibly_unassigned_paper in cluster_seeds_require:
-                continue
-            unassigned_paper = possibly_unassigned_paper
-            for paper_id in cluster_seeds_require.keys():
-                label = np.nan
-                if self.use_default_constraints_as_supervision:
-                    value = dataset.get_constraint(
-                        unassigned_paper,
-                        paper_id,
-                        dont_merge_cluster_seeds=self.dont_merge_cluster_seeds,
-                    )
-                    if value is not None:
-                        label = value - LARGE_INTEGER
-                all_pairs.append((unassigned_paper, paper_id, label))
-
-        batch_features, _, batch_nameless_features = many_pairs_featurize(
-            all_pairs,
-            dataset,
-            self.featurizer_info,
-            self.n_jobs,
-            use_cache=self.use_cache,
-            chunk_size=DEFAULT_CHUNK_SIZE,
-            nameless_featurizer_info=self.nameless_featurizer_info,
-        )
-
-        # get predictions where there isn't partial supervision
-        # and fill the rest with partial supervision
-        # undoing the offset by LARGE_INTEGER from above
-        logger.debug("Making predict flags")
-        batch_labels = np.array([i[2] for i in all_pairs])
-        predict_flag = np.isnan(batch_labels)
-        not_predict_flag = ~predict_flag
-        batch_predictions = np.zeros(len(batch_features))
-        # index 0 is p(not the same)
-        logger.debug("Pairwise classification")
-        if np.any(predict_flag):
-            if self.nameless_classifier is not None:
-                batch_predictions[predict_flag] = (
-                    self.classifier.predict_proba(batch_features[predict_flag, :])[:, 0]
-                    + self.nameless_classifier.predict_proba(batch_nameless_features[predict_flag, :])[  # type: ignore
-                        :, 0
-                    ]
-                ) / 2
-            else:
-                batch_predictions[predict_flag] = self.classifier.predict_proba(batch_features[predict_flag, :])[:, 0]
-        if np.any(not_predict_flag):
-            batch_predictions[not_predict_flag] = batch_labels[not_predict_flag] + LARGE_INTEGER
-
-        logger.debug("Computing average distances for unassigned papers")
-        papers_to_cluster_to_average_dist: Dict[str, Dict[int, Tuple[float, int]]] = defaultdict(
-            lambda: defaultdict(lambda: (0, 0))
-        )
-        for papers_pair, dist in zip(all_pairs, batch_predictions):
-            unassigned_paper, assigned_paper, _ = papers_pair
-            if assigned_paper not in cluster_seeds_require:
-                continue
-            cluster_id = cluster_seeds_require[assigned_paper]
-            previous_average, previous_count = papers_to_cluster_to_average_dist[unassigned_paper][cluster_id]
-            papers_to_cluster_to_average_dist[unassigned_paper][cluster_id] = (
-                (previous_average * previous_count + dist) / (previous_count + 1),
-                previous_count + 1,
-            )
+                                cluster_seeds_require[reclustered_papers_id] = new_cluster_num
 
         logger.debug("Assigning unassigned papers")
         pred_clusters = defaultdict(list)
         singleton_papers = []
         for papers_id, cluster_id in dataset.cluster_seeds_require.items():
             pred_clusters[f"{cluster_id}"].append(papers_id)
-        for (
-            unassigned_paper,
-            cluster_dists,
-        ) in papers_to_cluster_to_average_dist.items():
+        seeds = list(cluster_seeds_require)
+        if not seeds:
+            return {}
+        unassigned = list(dict.fromkeys(paper_id for paper_id in block_papers if paper_id not in cluster_seeds_require))
+        distances = chain.from_iterable(self._incremental_distances(dataset, unassigned, seeds))
+        for unassigned_paper in unassigned:
+            cluster_dists: Dict[Union[int, str], Tuple[float, int]] = {}
+            for cluster_id in cluster_seeds_require.values():
+                previous_average, previous_count = cluster_dists.get(cluster_id, (0.0, 0))
+                cluster_dists[cluster_id] = (
+                    (previous_average * previous_count + next(distances)) / (previous_count + 1),
+                    previous_count + 1,
+                )
             best_cluster_id = None
             best_dist = float("inf")
             for cluster_id, (average_dist, _) in cluster_dists.items():
@@ -752,16 +987,13 @@ class Clusterer:
                     best_dist = average_dist
             if best_cluster_id is not None:
                 # undo the reclustering step
-                new_name_disallowed = False
                 if best_cluster_id in recluster_map:
-                    best_cluster_id = recluster_map[best_cluster_id]  # type: ignore
-                if new_name_disallowed:
-                    singleton_papers.append(unassigned_paper)
-                else:
-                    pred_clusters[f"{best_cluster_id}"].append(unassigned_paper)
+                    best_cluster_id = recluster_map[best_cluster_id]
+                pred_clusters[f"{best_cluster_id}"].append(unassigned_paper)
             else:
                 singleton_papers.append(unassigned_paper)
 
+        del distances
         reclustered_output, _ = self.predict({"block": singleton_papers}, dataset)
         new_cluster_id = dataset.max_seed_cluster_id or 0
         for new_cluster in reclustered_output.values():
@@ -784,9 +1016,6 @@ class PairwiseModeler:
     search_space: Dict:
             A hyperopt search space for hyperparam optimization.
             Defaults to an appropriate LGBMClassifier space if not specified.
-    monotone_constraints: string
-            Monotonic constraints for lightbm only.
-            Defaults to None and is not used.
     n_iter: int
         Number of iterations for hyperparam optimization.
     n_jobs: int
@@ -800,7 +1029,6 @@ class PairwiseModeler:
         self,
         estimator: Optional[Any] = None,
         search_space: Optional[Dict[str, Any]] = None,
-        monotone_constraints: Optional[str] = None,
         n_iter: int = 50,
         n_jobs: int = 16,  # for the model, not the hyperopt
         random_state: int = 42,
@@ -834,12 +1062,6 @@ class PairwiseModeler:
         else:
             self.search_space = search_space
 
-        self.monotone_constraints = monotone_constraints
-        if self.monotone_constraints is not None and isinstance(self.estimator, lgb.LGBMClassifier):
-            self.estimator.set_params(monotone_constraints=self.monotone_constraints)
-            self.estimator.set_params(monotone_constraints_method="advanced")
-            self.search_space["monotone_penalty"] = hp.uniform("monotone_penalty", 0, 5)
-
         self.n_iter = n_iter
         self.n_jobs = n_jobs
         self.random_state = random_state
@@ -853,7 +1075,7 @@ class PairwiseModeler:
         y_train: np.ndarray,
         X_val: np.ndarray,
         y_val: np.ndarray,
-    ) -> Trials:
+    ) -> Optional[Trials]:
         """
         Fits the classifier
 
@@ -878,7 +1100,7 @@ class PairwiseModeler:
                 params = {k: intify(v) for k, v in params.items()}
                 self.estimator.set_params(**params)
                 self.estimator.fit(X_train, y_train)
-                y_pred_proba = self.estimator.predict_proba(X_val)[:, 1]
+                y_pred_proba = np.asarray(self.estimator.predict_proba(X_val))[:, 1]
                 return -precision_recall_fscore_support(y_val, y_pred_proba > 0.5, beta=1.0, average="macro")[2]
 
             self.hyperopt_trials_store = Trials()
@@ -895,7 +1117,8 @@ class PairwiseModeler:
             self.estimator.set_params(**self.best_params)
         else:
             self.best_params = {}
-            self.hyperopt_trials_store == {}
+            # No search ran, so drop trials from any earlier fit (this was a no-op comparison).
+            self.hyperopt_trials_store = None
 
         # refitting but only on training data so as not to leak anything
         self.classifier = self.estimator.fit(X_train, y_train)
@@ -905,111 +1128,6 @@ class PairwiseModeler:
     def predict_proba(self, X: np.ndarray) -> np.ndarray:
         assert self.classifier is not None, "You need to call fit first"
         return self.classifier.predict_proba(X)
-
-
-class VotingClassifier:
-    """
-    Stripped-down version of VotingClassifier that uses prefit estimators
-
-    Parameters
-    ----------
-    estimators: List[sklearn classifier]
-        A list of sklearn classifiers that support predict_proba.
-    voting: string
-        Type of voting.
-        Defaults to "hard", can also be "soft".
-        "soft" means "take the highest average probability class" and
-        "hard" means "take the class that the plurality of the models pick"
-    weights: List or np.array
-        Weights for each estimator.
-    """
-
-    def __init__(self, estimators, voting="soft", weights=None):
-        self.estimators = estimators
-        self.voting = voting
-        self.weights = weights
-
-    def fit(self, X, y, sample_weight=None):
-        raise NotImplementedError
-
-    def predict(self, X):
-        """
-        Predict class labels for X.
-
-        Parameters
-        ----------
-        X: {array-like, sparse matrix}, shape = [n_samples, n_features]
-            Training vectors, where n_samples is the number of samples and
-            n_features is the number of features.
-
-        Returns
-        -------
-        predictions : array-like, shape = [n_samples]
-            Predicted class labels.
-        """
-        if self.voting == "soft":
-            predictions = np.argmax(self.predict_proba(X), axis=1)
-        elif self.voting == "hard":
-            predictions = np.apply_along_axis(
-                lambda x: np.argmax(np.bincount(x, weights=self.weights)),
-                axis=1,
-                arr=self._predict(X).astype("int"),
-            )
-        else:
-            raise Exception("Voting type must be one of 'soft' or 'hard'")
-        return predictions
-
-    def _collect_probas(self, X):
-        """Collect results from clf.predict calls."""
-        return np.asarray([clf.predict_proba(X) for clf in self.estimators])
-
-    def predict_proba(self, X):
-        """
-        Compute probabilities of possible outcomes for samples in X.
-
-        Parameters
-        ----------
-        X : {array-like, sparse matrix}, shape = [n_samples, n_features]
-            Training vectors, where n_samples is the number of samples and
-            n_features is the number of features.
-
-        Returns
-        ----------
-        avg : array-like, shape = [n_samples, n_classes]
-            Weighted average probability for each class per sample.
-        """
-        if self.voting == "hard":
-            raise AttributeError("predict_proba is not available when" " voting=%r" % self.voting)
-        avg = np.average(self._collect_probas(X), axis=0, weights=self.weights)
-        return avg
-
-    def transform(self, X):
-        """
-        Return class labels or probabilities for X for each estimator.
-
-        Parameters
-        ----------
-        X : {array-like, sparse matrix}, shape = [n_samples, n_features]
-            Training vectors, where n_samples is the number of samples and
-            n_features is the number of features.
-
-        Returns
-        -------
-        If `voting='soft'`:
-          array-like = [n_classifiers, n_samples, n_classes]
-            Class probabilities calculated by each classifier.
-        If `voting='hard'`:
-          array-like = [n_samples, n_classifiers]
-            Class labels predicted by each classifier.
-        """
-        if self.voting == "soft":
-            return self._collect_probas(X)
-        else:
-            return self._predict(X)
-
-    def _predict(self, X):
-        """Collect results from clf.predict calls."""
-        return np.asarray([clf.predict(X) for clf in self.estimators]).T
 
 
 def intify(x):
@@ -1073,12 +1191,12 @@ class FastCluster(TransformerMixin, BaseEstimator):
         self.input_as_observation_matrix = input_as_observation_matrix
         self.labels_ = None
 
-    def fit(self, X: np.array) -> np.array:
+    def fit(self, X: np.ndarray) -> "FastCluster":
         """
         Fit the estimator on input data. The results are stored in self.labels_.
         Parameters
         ----------
-        X: np.array
+        X: np.ndarray
             The input may be either a 1-D condensed distance matrix
             or a 2-D array of observation vectors. If X is a 1-D condensed distance
             matrix, then it must be (N choose 2) sized vector, where N is the number
@@ -1105,22 +1223,25 @@ class FastCluster(TransformerMixin, BaseEstimator):
         self.labels_ = fcluster(Z, t=self.eps, criterion="distance")
         return self
 
-    def fit_transform(self, X: np.array) -> np.array:
+    def fit_transform(self, X: np.ndarray, y: Any = None, **fit_params: Any) -> np.ndarray:
         """
         Fit the estimator on input data, and returns results.
         Parameters
         ----------
-        X: np.array
+        X: np.ndarray
             The input may be either a 1-D condensed distance matrix
             or a 2-D array of observation vectors. If X is a 1-D condensed distance
             matrix, then it must be (N choose 2) sized vector, where N is the number
             of original observations paired in the distance matrix.
+        y: Any
+            ignored; present for scikit-learn API compatibility
+        **fit_params: Any
+            ignored; present for scikit-learn API compatibility
         Returns
         -------
-        np.array: A N-length array of clustering labels.
+        np.ndarray: A N-length array of clustering labels.
         """
-        self.fit(X)
-        return self.labels_
+        return cast(np.ndarray, self.fit(X).labels_)
 
-    def transform(self, X: np.array):
+    def transform(self, X: np.ndarray):
         raise Exception("FastCluster has no inductive mode. Use 'fit' or 'fit_transform' instead.")
