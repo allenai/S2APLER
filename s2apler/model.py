@@ -1,16 +1,17 @@
 from __future__ import annotations
 
 from s2apler.eval import b3_precision_recall_fscore
-from s2apler.featurizer import FeaturizationInfo, many_pairs_featurize, paper_featurizer
-from s2apler.data import PDData, condensed_offsets
+from s2apler.featurizer import FeaturizationInfo, paper_featurizer
+from s2apler.data import PDData, _BlockConstraints, condensed_offsets
 from s2apler.consts import LARGE_INTEGER
-from s2apler.native_scorer import scoring_classifier
+from s2apler.native_scorer import NativeLightGBMClassifier, _NativeBatchScorer, scoring_classifier
 from s2and.thread_config import resolve_n_jobs
 
-from typing import Dict, Optional, Any, Union, List, Tuple, Set, cast
+from typing import Dict, Optional, Any, Union, List, Tuple, Set, Iterator, cast
 from collections import defaultdict
 import warnings
 from functools import partial
+from itertools import chain, combinations
 from tqdm import tqdm
 import logging
 import copy
@@ -29,6 +30,8 @@ from sklearn.base import TransformerMixin, BaseEstimator
 from sklearn.exceptions import EfficiencyWarning
 
 logger = logging.getLogger("s2apler")
+
+_MAX_INFERENCE_PAIRS = 65_536
 
 # The paper order each live distance matrix from make_distance_matrices was built over, by
 # id(). predict reads a matrix by position, so it checks this order against its own.
@@ -252,27 +255,46 @@ def _condensed_pair_chunks(n: int, max_pairs: int):
     n: int
         the number of papers in the block
     max_pairs: int
-        the most pairs to yield at once, unless one row holds more
+        the most pairs to yield at once, including within a single row
 
     Yields
     ------
     (left, right, first_offset): paper indices of each pair, and the first pair's offset
     """
-    row = 0
-    while row < n - 1:
-        # Row i holds the n - 1 - i pairs (i, j) with j > i.
-        end = row + 1
-        total = n - 1 - row
-        while end < n - 1 and total + (n - 1 - end) <= max_pairs:
-            total += n - 1 - end
-            end += 1
-        rows = np.arange(row, end)
-        counts = n - 1 - rows
-        left = np.repeat(rows, counts)
-        starts = np.repeat(np.cumsum(counts) - counts, counts)
-        right = left + 1 + (np.arange(total) - starts)
-        yield left, right, row * n - row * (row + 1) // 2
-        row = end
+    row_ends = np.cumsum(np.arange(n - 1, 0, -1, dtype=np.int64))
+    total = n * (n - 1) // 2
+    for start in range(0, total, max_pairs):
+        offsets = np.arange(start, min(start + max_pairs, total), dtype=np.int64)
+        left = row_ends.searchsorted(offsets, side="right")
+        right = n - (row_ends[left] - offsets)
+        yield left, right, start
+
+
+class _PairScorer:
+    """Pack papers lazily once per prediction and score bounded batches by position."""
+
+    def __init__(self, clusterer: Clusterer, dataset: PDData, paper_ids: List[str]):
+        requested = clusterer.batch_size if clusterer.batch_size > 0 else _MAX_INFERENCE_PAIRS
+        self.batch_size = min(requested, _MAX_INFERENCE_PAIRS)
+        self.clusterer = clusterer
+        self.dataset = dataset
+        self.paper_ids = paper_ids
+        self.num_threads = resolve_n_jobs(clusterer.n_jobs) if clusterer.n_jobs != 0 else 1
+        self.featurizer = None
+        self.scorer: Any = None
+
+    def score(self, left: np.ndarray, right: np.ndarray) -> np.ndarray:
+        """Return full-precision P(not the same) for the unconstrained pairs."""
+        if self.featurizer is None:
+            self.featurizer = paper_featurizer(self.dataset.papers, self.paper_ids)
+            self.scorer = self.clusterer._scorer(self.clusterer.classifier)
+            if type(self.scorer) is NativeLightGBMClassifier:
+                self.scorer = _NativeBatchScorer(self.scorer, self.batch_size)
+        features = self.featurizer.featurize(left, right, num_threads=self.num_threads)
+        indices = self.clusterer.featurizer_info.indices_to_use
+        if indices != list(range(features.shape[1])):
+            features = np.take(features, indices, axis=1)
+        return self.scorer.predict_proba(features)[:, 0]
 
 
 class Clusterer:
@@ -306,7 +328,7 @@ class Clusterer:
             this flag controls whether to use cluster seeds to enforce "dont merge"
             as well as "must merge" constraints
         batch_size: int
-            batch size for featurization, lower means less memory, but slower
+            upper bound for inference pairs per batch; capped internally to limit peak memory
     """
 
     def __init__(
@@ -421,7 +443,7 @@ class Clusterer:
         yields pairs of ((paper id 1, paper id 2, label), index pair into the distance matrix, block key)
         """
         for block_key, papers in block_dict.items():
-            for i, j in zip(*np.triu_indices(len(papers), k=1)):
+            for i, j in combinations(range(len(papers)), 2):
                 # subtracting LARGE_INTEGER so many_pairs_featurize knows not to make features
                 label = np.nan
                 if (papers[i], papers[j]) in partial_supervision:
@@ -451,9 +473,9 @@ class Clusterer:
         """
         Creates the distance matrices for the input blocks.
 
-        Pairs are handled as arrays, not one Python object each: constraints come from
-        PDData.constraint_values, the native featurizer takes pair positions, and at most
-        batch_size pairs are featurized and scored at a time. The distances are the same as
+        Pairs are handled as arrays, not one Python object each: constraints are encoded
+        once per block, the native featurizer takes pair positions, and at most
+        min(batch_size, 65_536) pairs are scored at a time. The distances are the same as
         building each pair with distance_matrix_helper, which stays as the reference.
 
         Parameters
@@ -476,27 +498,25 @@ class Clusterer:
         logger.debug(f"Making {len(block_dict)} distance matrices")
         paper_ids = list(dict.fromkeys(paper_id for papers in block_dict.values() for paper_id in papers))
         position = {paper_id: i for i, paper_id in enumerate(paper_ids)}
-        num_threads = resolve_n_jobs(self.n_jobs) if self.n_jobs != 0 else 1
-        featurizer = None
+        scorer = _PairScorer(self, dataset, paper_ids)
         # Scored pairs wait here until a batch is full: (distances, offsets, left, right).
         pending: List[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
         pending_count = 0
 
         def score_pending():
-            nonlocal featurizer, pending, pending_count
-            if featurizer is None:
-                featurizer = paper_featurizer(dataset.papers, paper_ids)
-            left = np.concatenate([item[2] for item in pending])
-            right = np.concatenate([item[3] for item in pending])
-            features = featurizer.featurize(left, right, num_threads=num_threads)
-            features = features[:, self.featurizer_info.indices_to_use]
-            # index 0 is p(not the same)
-            probabilities = self._scorer(self.classifier).predict_proba(features)[:, 0]
+            nonlocal pending_count
+            if len(pending) == 1:
+                _, _, left, right = pending[0]
+            else:
+                left = np.concatenate([item[2] for item in pending])
+                right = np.concatenate([item[3] for item in pending])
+            probabilities = scorer.score(left, right)
             start = 0
             for distances, offsets, _, _ in pending:
                 distances[offsets] = probabilities[start : start + len(offsets)]
                 start += len(offsets)
-            pending, pending_count = [], 0
+            pending.clear()
+            pending_count = 0
 
         supervision = _supervision_by_block(block_dict, partial_supervision)
         distance_matrices = {}
@@ -506,9 +526,15 @@ class Clusterer:
             distances = np.zeros(n * (n - 1) // 2, dtype=np.float16)
             distance_matrices[block_key] = distances
             _remember_paper_order(distances, papers)
+            if n < 2:
+                continue
+            constraints = None
+            if self.use_default_constraints_as_supervision and type(dataset) is PDData:
+                constraints = _BlockConstraints(dataset, papers)
+                if block_key not in supervision and constraints.all_required(self.dont_merge_cluster_seeds):
+                    continue
             block_positions = np.array([position[paper_id] for paper_id in papers], dtype=np.uint32)
-            pair_rules = dataset.block_pair_rules(papers) if self.use_default_constraints_as_supervision else None
-            for left, right, first_offset in _condensed_pair_chunks(n, self.batch_size):
+            for left, right, first_offset in _condensed_pair_chunks(n, scorer.batch_size):
                 labels = self._pair_labels(
                     papers,
                     left,
@@ -517,19 +543,20 @@ class Clusterer:
                     dataset,
                     supervision.get(block_key),
                     incremental_dont_use_cluster_seeds,
-                    pair_rules,
+                    constraints,
                 )
-                offsets = np.arange(first_offset, first_offset + len(left))
                 fixed = ~np.isnan(labels)
                 # The same arithmetic as the per-pair path, which offset labels by LARGE_INTEGER.
-                distances[offsets[fixed]] = (labels[fixed] - LARGE_INTEGER) + LARGE_INTEGER
-                scored = ~fixed
-                if np.any(scored):
-                    pending.append(
-                        (distances, offsets[scored], block_positions[left[scored]], block_positions[right[scored]])
-                    )
-                    pending_count += int(np.count_nonzero(scored))
-                if pending_count >= self.batch_size:
+                chunk = distances[first_offset : first_offset + len(left)]
+                chunk[fixed] = (labels[fixed] - LARGE_INTEGER) + LARGE_INTEGER
+                scored = np.flatnonzero(~fixed)
+                if not len(scored):
+                    continue
+                if pending_count + len(scored) > scorer.batch_size:
+                    score_pending()
+                pending.append((chunk, scored, block_positions[left[scored]], block_positions[right[scored]]))
+                pending_count += len(scored)
+                if pending_count == scorer.batch_size:
                     score_pending()
         if pending:
             score_pending()
@@ -546,7 +573,7 @@ class Clusterer:
         dataset: PDData,
         supervision: Optional[Tuple[np.ndarray, np.ndarray]],
         incremental_dont_use_cluster_seeds: bool,
-        pair_rules: Optional[Tuple[np.ndarray, np.ndarray]],
+        constraints: Optional[_BlockConstraints],
     ) -> np.ndarray:
         """Labels for pairs of one block, as distance_matrix_helper gives them, without its offset.
 
@@ -566,14 +593,16 @@ class Clusterer:
             the block's partial supervision from _supervision_by_block, or None
         incremental_dont_use_cluster_seeds: bool
             whether to ignore the dataset's cluster seeds
-        pair_rules: Tuple[np.ndarray, np.ndarray]
-            dataset.block_pair_rules for the block
+        constraints: _BlockConstraints
+            precomputed rules for a standard PDData block
 
         Returns
         -------
         np.ndarray: each pair's partial supervision or constraint value, NaN where neither applies
         """
-        if self.use_default_constraints_as_supervision:
+        if constraints is not None:
+            labels = constraints.values(left, right, self.dont_merge_cluster_seeds, incremental_dont_use_cluster_seeds)
+        elif self.use_default_constraints_as_supervision:
             labels = dataset.constraint_values(
                 papers,
                 left,
@@ -581,7 +610,7 @@ class Clusterer:
                 first_offset,
                 dont_merge_cluster_seeds=self.dont_merge_cluster_seeds,
                 incremental_dont_use_cluster_seeds=incremental_dont_use_cluster_seeds,
-                pair_rules=pair_rules,
+                pair_rules=dataset.block_pair_rules(papers),
             )
         else:
             labels = np.full(len(left), np.nan)
@@ -798,11 +827,22 @@ class Clusterer:
                         "Build it over the block's titled papers sorted by id, or let predict build it."
                     )
                 cluster_model = self.set_params(cluster_model_params, clone_flag=True)
-                with warnings.catch_warnings():
-                    # annoying sparse matrix not sorted warning
-                    warnings.simplefilter("ignore", category=EfficiencyWarning)
-                    cluster_model.fit(dists[block_key])
-                labels = [int(label) for label in cluster_model.labels_]
+                distances = dists[block_key]
+                if (
+                    type(cluster_model) is FastCluster
+                    and cluster_model.linkage == "average"
+                    and not cluster_model.input_as_observation_matrix
+                    and cluster_model.eps >= 0
+                    and distances.dtype == np.float16
+                    and distances.flags.c_contiguous
+                    and not distances.view(np.uint8).any()
+                ):
+                    labels = [1] * n
+                else:
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore", category=EfficiencyWarning)
+                        cluster_model.fit(distances)
+                    labels = [int(label) for label in cluster_model.labels_]
             else:
                 labels = [0] * len(titled_paper_ids)
 
@@ -828,6 +868,39 @@ class Clusterer:
 
         return dict(pred_clusters), dists
 
+    def _incremental_distances(self, dataset: PDData, unassigned: List[str], seeds: List[str]) -> Iterator[np.ndarray]:
+        """Score the new-paper by seed rectangle in row order, even when a row spans batches."""
+        paper_ids = unassigned + seeds
+        scorer = _PairScorer(self, dataset, paper_ids)
+        constraints = None
+        if self.use_default_constraints_as_supervision and type(dataset) is PDData:
+            constraints = _BlockConstraints(dataset, paper_ids)
+        total = len(unassigned) * len(seeds)
+        for start in range(0, total, scorer.batch_size):
+            offsets = np.arange(start, min(start + scorer.batch_size, total), dtype=np.int64)
+            left, right = np.divmod(offsets, len(seeds))
+            right += len(unassigned)
+            if constraints is not None:
+                distances = constraints.values(left, right, self.dont_merge_cluster_seeds)
+            elif self.use_default_constraints_as_supervision:
+                distances = np.fromiter(
+                    (
+                        dataset.get_constraint(
+                            paper_ids[row], paper_ids[column], dont_merge_cluster_seeds=self.dont_merge_cluster_seeds
+                        )
+                        for row, column in zip(left, right)
+                    ),
+                    dtype=float,
+                    count=len(left),
+                )
+            else:
+                distances = np.full(len(left), np.nan)
+            unknown = np.isnan(distances)
+            distances[~unknown] = (distances[~unknown] - LARGE_INTEGER) + LARGE_INTEGER
+            if unknown.any():
+                distances[unknown] = scorer.score(left[unknown].astype(np.uint32), right[unknown].astype(np.uint32))
+            yield distances
+
     def predict_incremental(self, block_papers: List[str], dataset: PDData):
         """
         Predict clustering in incremental mode. This assumes that the majority of the labels are passed
@@ -840,9 +913,8 @@ class Clusterer:
         S2APLER would divide it into clusters. Mentions are incrementally added to these new subclusters,
         then reassembled to restore the complete claimed profile when S2APLER returns results.
 
-        Currently this would be useful in the following situation. We have a massive block, for which we want
-        to cluster a small number of new papers into (block size * number of new papers should be less
-        than the normal batch size).
+        Comparisons to the existing seeds are streamed in bounded batches. Only the current
+        paper's cluster averages are retained, at full precision and in seed insertion order.
 
         Note: this function was designed to work on a single block at a time.
 
@@ -858,7 +930,7 @@ class Clusterer:
         Dict: the predicted clusters
         """
         recluster_map = {}
-        cluster_seeds_require = copy.deepcopy(dataset.cluster_seeds_require)
+        cluster_seeds_require: Dict[str, Union[int, str]] = dict(dataset.cluster_seeds_require)
         if dataset.altered_cluster_papers is not None:
             altered_cluster_nums = set(
                 dataset.cluster_seeds_require[altered_paper_id] for altered_paper_id in dataset.altered_cluster_papers
@@ -887,66 +959,26 @@ class Clusterer:
                             new_cluster_num = str(altered_cluster_num) + f"_{i}"
                             recluster_map[new_cluster_num] = altered_cluster_num
                             for reclustered_papers_id in new_cluster_of_papers:
-                                cluster_seeds_require[reclustered_papers_id] = new_cluster_num  # type: ignore
-
-        all_pairs = []
-        for possibly_unassigned_paper in block_papers:
-            if possibly_unassigned_paper in cluster_seeds_require:
-                continue
-            unassigned_paper = possibly_unassigned_paper
-            for paper_id in cluster_seeds_require.keys():
-                label = np.nan
-                if self.use_default_constraints_as_supervision:
-                    value = dataset.get_constraint(
-                        unassigned_paper,
-                        paper_id,
-                        dont_merge_cluster_seeds=self.dont_merge_cluster_seeds,
-                    )
-                    if value is not None:
-                        label = value - LARGE_INTEGER
-                all_pairs.append((unassigned_paper, paper_id, label))
-
-        batch_features, _ = many_pairs_featurize(all_pairs, dataset, self.featurizer_info, self.n_jobs)
-
-        # get predictions where there isn't partial supervision
-        # and fill the rest with partial supervision
-        # undoing the offset by LARGE_INTEGER from above
-        logger.debug("Making predict flags")
-        batch_labels = np.array([i[2] for i in all_pairs])
-        predict_flag = np.isnan(batch_labels)
-        not_predict_flag = ~predict_flag
-        batch_predictions = np.zeros(len(batch_features))
-        # index 0 is p(not the same)
-        logger.debug("Pairwise classification")
-        if np.any(predict_flag):
-            batch_predictions[predict_flag] = self._scorer(self.classifier).predict_proba(
-                batch_features[predict_flag, :]
-            )[:, 0]
-        if np.any(not_predict_flag):
-            batch_predictions[not_predict_flag] = batch_labels[not_predict_flag] + LARGE_INTEGER
-
-        logger.debug("Computing average distances for unassigned papers")
-        papers_to_cluster_to_average_dist: Dict[str, Dict[int, Tuple[float, int]]] = defaultdict(
-            lambda: defaultdict(lambda: (0, 0))
-        )
-        for papers_pair, dist in zip(all_pairs, batch_predictions):
-            unassigned_paper, assigned_paper, _ = papers_pair
-            cluster_id = cluster_seeds_require[assigned_paper]
-            previous_average, previous_count = papers_to_cluster_to_average_dist[unassigned_paper][cluster_id]
-            papers_to_cluster_to_average_dist[unassigned_paper][cluster_id] = (
-                (previous_average * previous_count + dist) / (previous_count + 1),
-                previous_count + 1,
-            )
+                                cluster_seeds_require[reclustered_papers_id] = new_cluster_num
 
         logger.debug("Assigning unassigned papers")
         pred_clusters = defaultdict(list)
         singleton_papers = []
         for papers_id, cluster_id in dataset.cluster_seeds_require.items():
             pred_clusters[f"{cluster_id}"].append(papers_id)
-        for (
-            unassigned_paper,
-            cluster_dists,
-        ) in papers_to_cluster_to_average_dist.items():
+        seeds = list(cluster_seeds_require)
+        if not seeds:
+            return {}
+        unassigned = list(dict.fromkeys(paper_id for paper_id in block_papers if paper_id not in cluster_seeds_require))
+        distances = chain.from_iterable(self._incremental_distances(dataset, unassigned, seeds))
+        for unassigned_paper in unassigned:
+            cluster_dists: Dict[Union[int, str], Tuple[float, int]] = {}
+            for cluster_id in cluster_seeds_require.values():
+                previous_average, previous_count = cluster_dists.get(cluster_id, (0.0, 0))
+                cluster_dists[cluster_id] = (
+                    (previous_average * previous_count + next(distances)) / (previous_count + 1),
+                    previous_count + 1,
+                )
             best_cluster_id = None
             best_dist = float("inf")
             for cluster_id, (average_dist, _) in cluster_dists.items():
@@ -961,6 +993,7 @@ class Clusterer:
             else:
                 singleton_papers.append(unassigned_paper)
 
+        del distances
         reclustered_output, _ = self.predict({"block": singleton_papers}, dataset)
         new_cluster_id = dataset.max_seed_cluster_id or 0
         for new_cluster in reclustered_output.values():

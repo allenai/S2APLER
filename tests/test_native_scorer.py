@@ -5,7 +5,7 @@ import lightgbm as lgb
 import numpy as np
 import pytest
 
-from s2apler.native_scorer import NativeLightGBMClassifier
+from s2apler.native_scorer import NativeLightGBMClassifier, _NativeBatchScorer
 
 PROD_MODEL = "data/prod_model.pickle"
 
@@ -158,6 +158,48 @@ def test_grouped_rows_match_lightgbm_on_repeated_and_edge_rows(classifier):
     # Many repeats, plus rows that differ only within a bin or the zero window.
     rows = np.vstack([edges, edges[::-1], edges[:50] * (1 + 1e-12), np.where(edges == 0.0, 1e-36, edges)])
     assert np.array_equal(native.predict_proba(rows), classifier.predict_proba(rows))
+
+
+def test_batch_scorer_reuses_bins_with_bounded_request_local_state(classifier, monkeypatch):
+    native = NativeLightGBMClassifier.from_lgbm(classifier, num_threads=1)
+    booster = native._booster
+    sizes = []
+
+    class CountingBooster:
+        def predict_proba_positive(self, features, num_threads):
+            sizes.append(len(features))
+            return booster.predict_proba_positive(features, num_threads=num_threads)
+
+    monkeypatch.setattr(native, "_booster", CountingBooster())
+    scorer = _NativeBatchScorer(native, capacity=2)
+    features = np.full((4, 18), np.array([0.0, np.nan, 1.0, 1e-36])[:, None])
+    expected = np.asarray(classifier.predict_proba(features))
+    for indices in ([0, 1], [1, 3], [2, 1], [0, 2]):
+        assert np.array_equal(scorer.predict_proba(features[indices]), expected[indices])
+        assert len(scorer.scores) == 2
+    assert sizes == [2, 1, 1]
+    fresh = _NativeBatchScorer(native, capacity=2)
+    assert np.array_equal(fresh.predict_proba(features[[2, 0]]), expected[[2, 0]])
+    assert sizes == [2, 1, 1, 2]
+
+
+def test_batch_scorer_matches_lightgbm_across_evictions(classifier):
+    native = NativeLightGBMClassifier.from_lgbm(classifier, num_threads=2)
+    scorer = _NativeBatchScorer(native, capacity=31)
+    edges = edge_rows(classifier, 18, seed=7)[:400]
+    features = np.vstack((edges, edges[::-1], edges[:17]))
+    batches = [scorer.predict_proba(features[start : start + 31]) for start in range(0, len(features), 31)]
+    assert np.array_equal(np.vstack(batches), classifier.predict_proba(features))
+
+
+@pytest.mark.parametrize("thresholds", [None, [list(range(256))] + [[] for _ in range(17)]])
+def test_batch_scorer_falls_back_without_grouping(classifier, thresholds, monkeypatch):
+    native = NativeLightGBMClassifier.from_lgbm(classifier, num_threads=1)
+    monkeypatch.setattr(native, "_thresholds", thresholds)
+    scorer = _NativeBatchScorer(native, capacity=10)
+    features = rows()[:10]
+    assert np.array_equal(scorer.predict_proba(features), classifier.predict_proba(features))
+    assert scorer.rows is None and not len(scorer.scores)
 
 
 def test_grouping_turns_off_where_bins_do_not_decide_the_path():

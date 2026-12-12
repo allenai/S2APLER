@@ -87,7 +87,7 @@ def test_pair_chunks_cover_the_condensed_order(n, max_pairs):
     offset = 0
     for chunk_left, _, first_offset in chunks:
         assert first_offset == offset
-        assert len(chunk_left) <= max_pairs or len(set(chunk_left.tolist())) == 1
+        assert 0 < len(chunk_left) <= max_pairs
         offset += len(chunk_left)
 
 
@@ -98,8 +98,11 @@ def test_constraint_values_match_get_constraint(dont_merge, incremental, seed):
     dataset = crafted_dataset(seed)
     for papers in dataset.get_blocks().values():
         n = len(papers)
+        rules = dataset.block_pair_rules(papers)
         for left, right, first_offset in _condensed_pair_chunks(n, 37):
             values = dataset.constraint_values(papers, left, right, first_offset, dont_merge, incremental)
+            cached = dataset.constraint_values(papers, left, right, first_offset, dont_merge, incremental, rules)
+            np.testing.assert_array_equal(cached, values)
             for k, (i, j) in enumerate(zip(left, right)):
                 expected = dataset.get_constraint(
                     papers[i],
@@ -150,6 +153,101 @@ def test_distances_match_on_the_test_dataset():
     expected = reference_distances(clusterer, blocks, dataset, {}, False)
     assert all(actual[key].tobytes() == expected[key].tobytes() for key in expected)
     assert sum(len(list(combinations(p, 2))) for p in blocks.values()) == sum(map(len, actual.values()))
+
+
+def test_scoring_is_bounded_across_blocks_and_within_rows(monkeypatch):
+    sizes = []
+
+    def score(self, left, right):
+        sizes.append(len(left))
+        return np.full(len(right), 0.375)
+
+    monkeypatch.setattr("s2apler.model._MAX_INFERENCE_PAIRS", 5)
+    monkeypatch.setattr("s2apler.model._PairScorer.score", score)
+    clusterer = Clusterer(FeaturizationInfo(), None, use_default_constraints_as_supervision=False)
+    blocks = {"first": ["1", "2", "3"], "second": ["4", "5", "6"], "large": list(map(str, range(7, 20)))}
+    matrices = clusterer.make_distance_matrices(blocks, crafted_dataset(), disable_tqdm=True)
+    assert max(sizes) <= 5
+    assert sum(sizes) == 84
+    assert all(np.all(matrix == 0.375) for matrix in matrices.values())
+
+
+def test_dense_uri_rules_do_not_materialize_pairs(monkeypatch):
+    papers = {
+        str(index): {
+            "title": "A shared title",
+            "source_uris": ["first", "second", "first"],
+            "authors": [{"last": "Kim" if index == 3 else "Lee"}],
+            "doi": {0: "10.1/a", 1: "10.1/b"}.get(index),
+            "pmid": {0: "1", 2: "2"}.get(index),
+            "block": "b",
+        }
+        for index in range(24)
+    }
+    dataset = PDData(papers, "uri", mode="inference", cluster_seeds={"5": {"0": "disallow"}})
+    clusterer = Clusterer(FeaturizationInfo(), small_classifier(), n_jobs=1, batch_size=7)
+    blocks = dataset.get_blocks()
+    expected = reference_distances(clusterer, blocks, dataset, {}, False)
+    monkeypatch.setattr(dataset, "block_pair_rules", lambda *_: pytest.fail("expanded shared URI group"))
+    actual = clusterer.make_distance_matrices(blocks, dataset, disable_tqdm=True)
+    assert actual["b"].tobytes() == expected["b"].tobytes()
+
+
+@pytest.mark.parametrize("identifier", ["doi", "pmid", "pdf_hash"])
+def test_shared_id_skips_pairs_and_linkage(monkeypatch, identifier):
+    papers = {key: {"title": "Paper", "authors": [], "block": "b", identifier: "shared"} for key in "dcba"}
+    dataset = PDData(papers, "shared", mode="inference")
+    clusterer = Clusterer(FeaturizationInfo(), None, n_jobs=1)
+    monkeypatch.setattr("s2apler.model._condensed_pair_chunks", lambda *_: pytest.fail("expanded known pairs"))
+    monkeypatch.setattr("s2apler.model.linkage", lambda *_args, **_kwargs: pytest.fail("ran linkage"))
+    clusters, matrices = clusterer.predict(dataset.get_blocks(), dataset)
+    assert clusters == {"b_1": list("abcd")}
+    assert matrices is not None
+    assert matrices["b"].tobytes() == np.zeros(6, dtype=np.float16).tobytes()
+    matrices["b"][0] = 0.5
+    assert matrices["b"][1] == 0
+
+
+def test_shared_id_shortcut_respects_overrides():
+    papers = {key: {"title": "Paper", "authors": [], "block": "b", "doi": "10.1/a"} for key in "abcd"}
+    dataset = PDData(papers, "shared", mode="inference")
+    clusterer = Clusterer(FeaturizationInfo(), small_classifier(), n_jobs=1, batch_size=2)
+    blocks = dataset.get_blocks()
+    for seeds, disallow, partial, use_constraints in [
+        ({}, set(), {("b", "a"): 0.375}, True),
+        ({}, {("c", "a")}, {}, True),
+        ({"a": 3, "d": 4}, set(), {}, True),
+        ({}, set(), {}, False),
+    ]:
+        dataset.cluster_seeds_require = seeds
+        dataset.cluster_seeds_disallow = disallow
+        clusterer.use_default_constraints_as_supervision = use_constraints
+        expected = reference_distances(clusterer, blocks, dataset, partial, False)
+        actual = clusterer.make_distance_matrices(blocks, dataset, partial, disable_tqdm=True)
+        assert expected["b"].any() and actual["b"].tobytes() == expected["b"].tobytes()
+
+
+def test_zero_distances_still_respect_negative_threshold():
+    papers = {key: {"title": "Paper", "authors": [], "block": "b"} for key in "abc"}
+    dataset = PDData(papers, "zero", mode="inference")
+    clusterer = Clusterer(FeaturizationInfo(), None, use_default_constraints_as_supervision=False)
+    clusters, _ = clusterer.predict(
+        dataset.get_blocks(), dataset, dists={"b": np.zeros(3, dtype=np.float16)}, cluster_model_params={"eps": -1}
+    )
+    assert len(clusters) == 3
+
+
+@pytest.mark.parametrize("field", ["arxiv_id", "pdf_hash"])
+def test_shared_arxiv_or_multi_doi_pdf_still_needs_scores(field):
+    papers = {
+        key: {"title": "Paper", "authors": [], "block": "b", field: "2401.00001", "doi": f"10.1/{key}"} for key in "abc"
+    }
+    dataset = PDData(papers, "distinct", mode="inference")
+    clusterer = Clusterer(FeaturizationInfo(), small_classifier(), n_jobs=1)
+    blocks = dataset.get_blocks()
+    expected = reference_distances(clusterer, blocks, dataset, {}, False)
+    actual = clusterer.make_distance_matrices(blocks, dataset, disable_tqdm=True)
+    assert expected["b"].all() and actual["b"].tobytes() == expected["b"].tobytes()
 
 
 def test_small_inputs_preprocess_without_a_process_pool(monkeypatch):

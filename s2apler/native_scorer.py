@@ -140,19 +140,7 @@ class NativeLightGBMClassifier:
         -------
         np.ndarray: an (n, 2) array of class probabilities
         """
-        X = np.ascontiguousarray(X, dtype=np.float64)
-        grouped = None
-        if self._thresholds is not None and X.ndim == 2 and X.shape[1] == len(self._thresholds) and len(X) > 1:
-            grouped = load_s2apler_rust_extension().distinct_bin_rows(X, self._thresholds, num_threads=self.num_threads)
-        if grouped is None:
-            positive = self._booster.predict_proba_positive(X, num_threads=self.num_threads)
-        else:
-            first_rows, groups = grouped
-            # Rows in one group take the same path through every tree, so they score the same.
-            distinct = np.ascontiguousarray(X[first_rows])
-            positive = self._booster.predict_proba_positive(distinct, num_threads=self.num_threads)[groups]
-        # LGBMClassifier stacks 1 - p and p the same way, so both columns match it exactly.
-        return np.vstack((1.0 - positive, positive)).transpose()
+        return _NativeBatchScorer(self, capacity=0).predict_proba(X)
 
     def __getstate__(self) -> Dict[str, Any]:
         # The native booster can't be pickled; rebuild it from the model text instead.
@@ -160,6 +148,48 @@ class NativeLightGBMClassifier:
 
     def __setstate__(self, state: Dict[str, Any]):
         self.__init__(state["model_text"], state["num_threads"])
+
+
+class _NativeBatchScorer:
+    """Reuse at most one batch of split-bin representatives within a single prediction.
+
+    The native grouper numbers bins by first appearance. Prepending the distinct cached rows
+    assigns them the first group numbers, leaving only the new groups for the booster.
+    """
+
+    def __init__(self, classifier: NativeLightGBMClassifier, capacity: int):
+        self.classifier = classifier
+        self.capacity = capacity
+        self.rows: Optional[np.ndarray] = None
+        self.scores = np.empty(0, dtype=np.float64)
+
+    def predict_proba(self, features: np.ndarray) -> np.ndarray:
+        """Return both class probabilities without retaining any input array views."""
+        values = np.ascontiguousarray(features, dtype=np.float64)
+        thresholds = self.classifier._thresholds
+        threads = self.classifier.num_threads
+        booster = self.classifier._booster
+        cached = len(self.scores)
+        grouped = None
+        combined = values
+        if thresholds is not None and values.ndim == 2 and values.shape[1] == len(thresholds) and len(values):
+            if self.rows is not None:
+                combined = np.concatenate((self.rows, values))
+            grouped = load_s2apler_rust_extension().distinct_bin_rows(combined, thresholds, num_threads=threads)
+        if grouped is None:
+            positive = booster.predict_proba_positive(values, num_threads=threads)
+        else:
+            first_rows, groups = grouped
+            scores = self.scores
+            if len(first_rows) > cached:
+                distinct = combined[first_rows[cached:]]
+                new_scores = booster.predict_proba_positive(distinct, num_threads=threads)
+                scores = np.concatenate((scores, new_scores)) if cached else new_scores
+                if self.capacity:
+                    self.rows = combined[first_rows[-self.capacity :]]
+                    self.scores = scores[-self.capacity :].copy()
+            positive = scores[groups[cached:]]
+        return np.vstack((1.0 - positive, positive)).transpose()
 
 
 # Native scorers by LightGBM booster. Converting dumps the whole model as text (about 18 MB for

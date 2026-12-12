@@ -212,6 +212,119 @@ def _strong_signals_disagree(p1: "Paper", p2: "Paper") -> bool:
     return False
 
 
+def _uri_groups(papers: List[Paper]) -> Dict[int, List[np.ndarray]]:
+    """Index shared URI/title groups by member, retaining each sorted group only once."""
+    groups = defaultdict(list)
+    for position, paper in enumerate(papers):
+        if paper.source_uris and paper.title:
+            for uri in set(paper.source_uris):
+                groups[uri, paper.title].append(position)
+    memberships = defaultdict(list)
+    for members in groups.values():
+        if len(members) > 1:
+            positions = np.asarray(members, dtype=np.int64)
+            for member in members:
+                memberships[member].append(positions)
+    return memberships
+
+
+def _row_matches(left: np.ndarray, right: np.ndarray, groups: Dict[int, List[np.ndarray]]) -> np.ndarray:
+    """Match sorted member lists against a chunk of consecutive, row-major pairs."""
+    matched = np.zeros(len(left), dtype=bool)
+    starts = np.flatnonzero(left[1:] != left[:-1]) + 1
+    for start, end in zip(np.r_[0, starts], np.r_[starts, len(left)]):
+        for members in groups.get(left[start], ()):
+            first = right[start]
+            lower, upper = members.searchsorted([first, right[end - 1] + 1])
+            matched[start + (members[lower:upper] - first)] = True
+    return matched
+
+
+class _BlockConstraints:
+    """Encode paper attributes once and apply get_constraint in reverse priority order."""
+
+    def __init__(self, dataset: "PDData", paper_ids: List[str], *, indexed: bool = True):
+        papers = [dataset.papers[str(paper_id)] for paper_id in paper_ids]
+        self.source = _codes([paper.source for paper in papers])
+        self.publisher = np.array([paper.source in PUBLISHER_SOURCES for paper in papers], dtype=bool)
+        self.source_id = _codes([paper.source_id for paper in papers])
+        self.notice = np.array([paper_id in dataset.correction_notices for paper_id in paper_ids], dtype=bool)
+        self.doi = _codes([paper.doi for paper in papers])
+        self.pmid = _codes([paper.pmid for paper in papers])
+        self.pdf = _codes(
+            [paper.pdf_hash if paper.pdf_hash not in dataset.multi_doi_pdf_hashes else None for paper in papers]
+        )
+        self.seed = _codes([dataset.cluster_seeds_require.get(paper_id) for paper_id in paper_ids])
+        self.uri_groups = _uri_groups(papers) if indexed else {}
+        if self.uri_groups:
+            self.surname = _codes(
+                [paper.authors[0].author_info_last_normalized or None if paper.authors else None for paper in papers]
+            )
+        self.disallowed: Dict[int, List[np.ndarray]] = {}
+        if indexed and dataset.cluster_seeds_disallow:
+            positions = {paper_id: index for index, paper_id in enumerate(paper_ids)}
+            partners = dataset._disallow_partners()
+            for paper_id, index in positions.items():
+                others = sorted(positions[other] for other in partners.get(paper_id, ()) if other in positions)
+                if others:
+                    self.disallowed[index] = [np.asarray(others, dtype=np.int64)]
+
+    def all_required(self, dont_merge_cluster_seeds: bool) -> bool:
+        """Whether one pairwise identifier forces every distance to zero without a seed veto."""
+        if self.disallowed or (dont_merge_cluster_seeds and np.any(self.seed > 0)):
+            return False
+        return any(np.all(codes == 0) for codes in (self.doi, self.pmid, self.pdf))
+
+    def values(
+        self,
+        left: np.ndarray,
+        right: np.ndarray,
+        dont_merge_cluster_seeds: bool,
+        incremental_dont_use_cluster_seeds: bool = False,
+        pair_rules: Optional[Tuple[np.ndarray, np.ndarray]] = None,
+    ) -> np.ndarray:
+        """Resolve a chunk of condensed or rectangular pairs; optional rule offsets are chunk-local."""
+        values = np.full(len(left), np.nan)
+        if not len(left):
+            return values
+        if self.publisher.any():
+            same = (
+                (self.source_id[left] >= 0)
+                & (self.source_id[right] >= 0)
+                & (self.source[left] == self.source[right])
+                & self.publisher[left]
+                & (self.source_id[left] != self.source_id[right])
+            )
+            values[same] = CLUSTER_SEEDS_LOOKUP["disallow"]
+        if self.notice.any():
+            values[self.notice[left] != self.notice[right]] = CLUSTER_SEEDS_LOOKUP["disallow"]
+
+        if pair_rules is not None:
+            values[pair_rules[0]] = CLUSTER_SEEDS_LOOKUP["require"]
+        elif self.uri_groups:
+            matched = _row_matches(left, right, self.uri_groups)
+            for codes in (self.doi, self.pmid, self.surname):
+                matched &= (codes[left] < 0) | (codes[right] < 0) | (codes[left] == codes[right])
+            values[matched] = CLUSTER_SEEDS_LOOKUP["require"]
+
+        for codes in (self.pdf, self.pmid, self.doi):
+            if np.any(codes >= 0):
+                values[(codes[left] >= 0) & (codes[left] == codes[right])] = CLUSTER_SEEDS_LOOKUP["require"]
+
+        if np.any(self.seed >= 0):
+            both_seeded = (self.seed[left] >= 0) & (self.seed[right] >= 0)
+            if dont_merge_cluster_seeds:
+                values[both_seeded & (self.seed[left] != self.seed[right])] = CLUSTER_SEEDS_LOOKUP["disallow"]
+            if not incremental_dont_use_cluster_seeds:
+                values[both_seeded & (self.seed[left] == self.seed[right])] = CLUSTER_SEEDS_LOOKUP["require"]
+
+        if pair_rules is not None:
+            values[pair_rules[1]] = CLUSTER_SEEDS_LOOKUP["disallow"]
+        elif self.disallowed:
+            values[_row_matches(left, right, self.disallowed)] = CLUSTER_SEEDS_LOOKUP["disallow"]
+        return values
+
+
 class PDData:
     """
     The main class for holding our representation of an paper disambiguation data
@@ -627,8 +740,8 @@ class PDData:
     def block_pair_rules(self, paper_ids: List[str]) -> Tuple[np.ndarray, np.ndarray]:
         """Finds the pairs of one block that constraint rules match by index, not by array.
 
-        Both rules match few pairs, so constraint_values looks them up here once per block
-        instead of once per chunk of pairs.
+        This explicit list can be quadratic for a shared URI and title. Inference uses
+        _BlockConstraints to resolve those groups a chunk at a time instead.
 
         Parameters
         ----------
@@ -650,20 +763,12 @@ class PDData:
             i, j = np.array(pairs, dtype=np.int64).T
             return condensed_offsets(np.minimum(i, j), np.maximum(i, j), n)
 
-        by_uri_and_title = defaultdict(list)
-        for position, paper in enumerate(papers):
-            if paper.source_uris and paper.title:
-                for uri in set(paper.source_uris):
-                    by_uri_and_title[(uri, paper.title)].append(position)
-        candidates = {
-            (members[a], members[b])
-            for members in by_uri_and_title.values()
-            for a in range(len(members))
-            for b in range(a + 1, len(members))
-        }
-        same_uri_and_title = [
-            (i, j) for i, j in sorted(candidates) if not _strong_signals_disagree(papers[i], papers[j])
-        ]
+        def uri_offsets():
+            for row, groups in sorted(_uri_groups(papers).items()):
+                candidates = {other for members in groups for other in members if other > row}
+                for other in sorted(candidates):
+                    if not _strong_signals_disagree(papers[row], papers[other]):
+                        yield row * n - row * (row + 1) // 2 + other - row - 1
 
         position = {paper_id: k for k, paper_id in enumerate(paper_ids)}
         partners = self._disallow_partners()
@@ -673,18 +778,18 @@ class PDData:
             for partner in partners.get(paper_id, ())
             if partner in position and partner != paper_id
         ]
-        return offsets(same_uri_and_title), offsets(disallowed)
+        return np.fromiter(uri_offsets(), dtype=np.int64), offsets(disallowed)
 
     def _disallow_partners(self) -> Dict[str, Set[str]]:
         """Each paper's disallowed partners, rebuilt only when the seed set changes."""
-        key = (id(self.cluster_seeds_disallow), len(self.cluster_seeds_disallow))
+        # A caller can replace a pair in place without changing the set's identity or length.
         cached = getattr(self, "_disallow_partners_cache", None)
-        if cached is None or cached[0] != key:
+        if cached is None or cached[0] != self.cluster_seeds_disallow:
             partners: Dict[str, Set[str]] = defaultdict(set)
             for paper_a, paper_b in self.cluster_seeds_disallow:
                 partners[paper_a].add(paper_b)
                 partners[paper_b].add(paper_a)
-            cached = (key, dict(partners))
+            cached = (frozenset(self.cluster_seeds_disallow), dict(partners))
             self._disallow_partners_cache = cached
         return cached[1]
 
@@ -726,51 +831,14 @@ class PDData:
         -------
         np.ndarray: the constraint value of each pair, NaN where get_constraint returns None
         """
-        papers = [self.papers[str(paper_id)] for paper_id in paper_ids]
-        values = np.full(len(left), np.nan)
-        same_uri_and_title, disallowed = self.block_pair_rules(paper_ids) if pair_rules is None else pair_rules
 
-        def fill_offsets(offsets: np.ndarray, value: float):
-            # Rules that match few pairs are found by index, then placed by condensed offset.
-            offsets = offsets - first_offset
-            values[offsets[(offsets >= 0) & (offsets < len(values))]] = value
+        def local_offsets(offsets: np.ndarray) -> np.ndarray:
+            return offsets[(offsets >= first_offset) & (offsets < first_offset + len(left))] - first_offset
 
-        source = _codes([paper.source for paper in papers])
-        is_publisher = np.array([paper.source in PUBLISHER_SOURCES for paper in papers], dtype=bool)
-        source_id = _codes([paper.source_id for paper in papers])
-        same = (
-            (source_id[left] >= 0)
-            & (source_id[right] >= 0)
-            & (source[left] == source[right])
-            & is_publisher[left]
-            & (source_id[left] != source_id[right])
-        )
-        values[same] = CLUSTER_SEEDS_LOOKUP["disallow"]
-        notice = np.array([paper_id in self.correction_notices for paper_id in paper_ids], dtype=bool)
-        values[notice[left] != notice[right]] = CLUSTER_SEEDS_LOOKUP["disallow"]
-
-        # Same source URI and the same title.
-        fill_offsets(same_uri_and_title, CLUSTER_SEEDS_LOOKUP["require"])
-
-        pdf_hash = _codes(
-            [paper.pdf_hash if paper.pdf_hash not in self.multi_doi_pdf_hashes else None for paper in papers]
-        )
-        for codes in (
-            pdf_hash,
-            _codes([paper.pmid for paper in papers]),
-            _codes([paper.doi for paper in papers]),
-        ):
-            values[(codes[left] >= 0) & (codes[left] == codes[right])] = CLUSTER_SEEDS_LOOKUP["require"]
-
-        seed = _codes([self.cluster_seeds_require.get(paper_id) for paper_id in paper_ids])
-        both_seeded = (seed[left] >= 0) & (seed[right] >= 0)
-        if dont_merge_cluster_seeds:
-            values[both_seeded & (seed[left] != seed[right])] = CLUSTER_SEEDS_LOOKUP["disallow"]
-        if not incremental_dont_use_cluster_seeds:
-            values[both_seeded & (seed[left] == seed[right])] = CLUSTER_SEEDS_LOOKUP["require"]
-
-        fill_offsets(disallowed, CLUSTER_SEEDS_LOOKUP["disallow"])
-        return values
+        constraints = _BlockConstraints(self, paper_ids, indexed=pair_rules is None)
+        if pair_rules is not None:
+            pair_rules = local_offsets(pair_rules[0]), local_offsets(pair_rules[1])
+        return constraints.values(left, right, dont_merge_cluster_seeds, incremental_dont_use_cluster_seeds, pair_rules)
 
     def get_blocks(self) -> Dict[str, List[str]]:
         """

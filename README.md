@@ -167,8 +167,18 @@ pred_clusters, pred_distance_matrices = clusterer.predict(pddata.get_blocks(), p
 
 Our S2 production models are in the `data` folder.
 
-### Incremental prediction
-There is a also a `predict_incremental` function on the `Clusterer`, that allows prediction for just a small set of *new* papers. When instantiating `PDData`, you can pass in `cluster_seeds`, which will be used instead of model predictions for those papers. If you call `predict_incremental`, the full distance matrix will not be created, and the new papers will simply be assigned to the cluster they have the lowest average distance to, as long as it is below the model's `eps`, or separately reclustered with the other unassigned papers, if not within `eps` of any existing cluster.
+### Large blocks and incremental prediction
+For large blocks, `Clusterer` scores at most 65,536 pairs per batch. Set a smaller positive
+`batch_size` to reduce temporary memory further. When the native classifier can group rows
+by their LightGBM split bins, it reuses up to one batch of distinct scores across batches
+within the same prediction. Full `predict` still returns a condensed
+`float16` distance vector for each block of titled papers. That vector takes `n * (n - 1)`
+bytes for `n` titled papers, and exact linkage can require additional quadratic memory.
+
+When `PDData` has `require` seeds, `predict_incremental` streams new-paper comparisons to
+those seeds without building the full cross-product. Each new paper joins the cluster with
+the lowest average distance if it is strictly below `eps`. The remaining papers are clustered
+together with full `predict`, so its memory requirements still apply to that subset.
 
 ## Licensing
 The code in this repo is released under the Apache 2.0 license (license included in the repo. The dataset is released under ODC-BY (included in S3 bucket with the data). We would also like to acknowledge that some of the affiliations data comes directly from the Microsoft Academic Graph (https://aka.ms/msracad).
