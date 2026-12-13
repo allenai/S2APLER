@@ -117,6 +117,21 @@ class TestSourceUriConstraint(unittest.TestCase):
         )
         assert dataset.get_constraint("1", "2") is None
 
+    def test_blank_and_whitespace_source_uris_do_not_force_merge(self):
+        for uris_1, uris_2 in [
+            ([""], [""]),
+            (["   "], ["   "]),
+            (["https://example.com/a.pdf", ""], ["https://example.com/b.pdf", ""]),
+            (["\t", ""], ["\t"]),
+        ]:
+            dataset = self._make_dataset(
+                {
+                    "1": {"title": "A", "authors": [], "source_uris": uris_1, "block": "a"},
+                    "2": {"title": "A", "authors": [], "source_uris": uris_2, "block": "a"},
+                }
+            )
+            assert dataset.get_constraint("1", "2") is None
+
     def test_shared_uri_but_different_titles_does_not_force_merge(self):
         # Models the proceedings/index-page case: one URL serves multiple distinct papers.
         # E.g. http://splc2010.postech.ac.kr/SPLC2010_second_volume.pdf has 51 distinct titles.
