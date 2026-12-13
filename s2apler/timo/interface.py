@@ -9,8 +9,8 @@ as a definition of the objects it expects, and those it returns.
 import pickle
 from os.path import join
 from typing import Optional, List, Dict, Union
-from pydantic import BaseModel, BaseSettings, Field
-from s2apler.data import PDData
+from pydantic import BaseModel, BaseSettings, Field, validator
+from s2apler.data import PDData, _clean_source_uris
 
 
 class Author(BaseModel):
@@ -35,6 +35,14 @@ class Paper(BaseModel):
     pdf_hash: Optional[str] = Field(required=False)
     source: Optional[str] = Field(required=False)
     block: Optional[str] = Field(required=False)
+    source_uris: Optional[List[str]] = Field(default=None)
+
+    @validator("source_uris", pre=True)
+    def _validate_source_uris(cls, value: object) -> object:
+        # Clean before Pydantic coerces non-strings (e.g. 0 -> "0", False -> "False").
+        if value is None or not isinstance(value, (list, tuple)):
+            return value
+        return _clean_source_uris(value)
 
 
 class Instance(BaseModel):

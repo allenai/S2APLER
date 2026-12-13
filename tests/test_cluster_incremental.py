@@ -77,6 +77,21 @@ def test_incremental_prediction_uses_revised_disallow_pair():
     assert clusterer.predict_incremental(["e"], dataset) == {"0": ["d", "c", "e"], "1": ["a", "b"]}
 
 
+def test_incremental_blank_source_uris_do_not_force_merge():
+    papers = {
+        "a": {"title": "Same Title", "authors": [], "block": "b", "source_uris": ["https://example.org/a", ""]},
+        "b": {"title": "Same Title", "authors": [], "block": "b", "source_uris": ["   "]},
+        "c": {"title": "Same Title", "authors": [], "block": "b", "source_uris": ["https://example.org/c", ""]},
+    }
+    dataset = PDData(papers, cluster_seeds={"a": {"b": "require"}}, name="inc_blank_uri", mode="inference", n_jobs=1)
+    assert dataset.papers["a"].source_uris == ["https://example.org/a"]
+    assert dataset.papers["b"].source_uris is None
+    assert dataset.papers["c"].source_uris == ["https://example.org/c"]
+    clusterer = Clusterer(FeaturizationInfo(), ScriptedClassifier([0.9, 0.9]), n_jobs=1)
+    output = clusterer.predict_incremental(list("abc"), dataset)
+    assert sorted(sorted(group) for group in output.values()) == [["a", "b"], ["c"]]
+
+
 class TestClusterer(unittest.TestCase):
     def setUp(self):
         super().setUp()

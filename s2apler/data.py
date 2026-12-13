@@ -98,6 +98,14 @@ def _blank_to_none(value: Any) -> Optional[str]:
     return str(value).strip() or None
 
 
+def _clean_source_uris(values: Any) -> Optional[List[str]]:
+    """Drops blank or missing source URIs so empty entries cannot force unrelated papers together."""
+    if not values or isinstance(values, (str, bytes)):
+        return None
+    cleaned = [uri for uri in values if isinstance(uri, str) and uri.strip()]
+    return cleaned or None
+
+
 def normalize_doi(doi: Optional[str]) -> Optional[str]:
     """Canonicalizes a DOI: trims, strips resolver prefixes, decodes URL escapes, lowercases.
 
@@ -421,7 +429,7 @@ class PDData:
                 pdf_hash=_blank_to_none(paper.get("pdf_hash", None)),
                 block=paper.get("block", None),
                 corpus_paper_id=paper.get("corpus_paper_id", None),
-                source_uris=paper.get("source_uris", None),
+                source_uris=_clean_source_uris(paper.get("source_uris", None)),
                 arxiv_id=extract_arxiv_id(
                     paper.get("source", None),
                     paper.get("source_id", None),
