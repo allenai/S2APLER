@@ -1,8 +1,10 @@
 import copy
 import json
 import os
+from pathlib import Path
 
 import pytest
+import yaml
 
 from s2apler.data import PDData
 from s2apler.native_scorer import NativeLightGBMClassifier
@@ -106,3 +108,50 @@ def test_predict_batch_predicts_each_instance(predictor, raw_papers):
     predictions = predictor.predict_batch([Instance(papers=papers), Instance(papers=one_block)])
     assert len(predictions) == 2
     assert_partition(predictions[1].prediction, one_block)
+
+
+def test_predict_one_forwards_source_uris_to_constraints(predictor):
+    shared_url = "https://example.org/papers/sparse-record.pdf"
+    base = {
+        "title": "A Short Title",
+        "authors": [],
+        "block": "block",
+    }
+    without_uris = Instance(
+        papers={
+            "p1": {**base, "sourced_paper_id": "p1", "year": 2010},
+            "p2": {**base, "sourced_paper_id": "p2", "year": 2020},
+        }
+    )
+    baseline = predictor.predict_one(without_uris).prediction
+    assert_partition(baseline, ["p1", "p2"])
+    assert len(baseline) == 2
+
+    with_uris = Instance(
+        papers={
+            "p1": {**base, "sourced_paper_id": "p1", "year": 2010, "source_uris": [shared_url]},
+            "p2": {**base, "sourced_paper_id": "p2", "year": 2020, "source_uris": [shared_url]},
+        }
+    )
+    assert with_uris.papers["p1"].source_uris == [shared_url]
+    # Without source_uris, sparse papers 10 years apart stay separate; with source_uris,
+    # the URL+title hard constraint merges them.
+    prediction = predictor.predict_one(with_uris).prediction
+    assert_partition(prediction, ["p1", "p2"])
+    assert len(prediction) == 1
+
+    # Omitted, None, and empty source_uris all validate cleanly.
+    for extra in ({}, {"source_uris": None}, {"source_uris": []}):
+        parsed = Instance(
+            papers={
+                "p1": {"sourced_paper_id": "p1", "title": "A Short Title", "block": "block", **extra},
+            }
+        )
+        assert parsed.papers["p1"].source_uris in (None, [])
+
+
+def test_timo_config_does_not_install_rust_toolchain():
+    config_path = Path("s2apler/timo/config.yaml")
+    config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    for variant_name, variant in config["model_variants"].items():
+        assert variant["docker_run_commands"] == [], f"{variant_name} should not install a compiler toolchain"

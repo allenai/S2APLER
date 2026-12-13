@@ -35,6 +35,7 @@ class Paper(BaseModel):
     pdf_hash: Optional[str] = Field(required=False)
     source: Optional[str] = Field(required=False)
     block: Optional[str] = Field(required=False)
+    source_uris: Optional[List[str]] = Field(default=None)
 
 
 class Instance(BaseModel):
