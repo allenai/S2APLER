@@ -130,18 +130,25 @@ def test_predict_batch_predicts_each_instance(predictor, raw_papers):
         (["   "], ["   "], None),
         (["https://example.org/a.pdf", ""], ["https://example.org/b.pdf", ""], None),
         (["https://example.org/a.pdf", "  "], ["https://example.org/a.pdf"], CLUSTER_SEEDS_LOOKUP["require"]),
+        ([0], [0], None),
+        ([False], [False], None),
+        ([None], [None], None),
+        (["https://example.org/a.pdf", 0, False], ["https://example.org/b.pdf", 0, False], None),
         ([], [], None),
         (None, None, None),
     ],
 )
 def test_timo_instance_forwards_source_uris_to_constraints(uris_1, uris_2, expected):
     base = {"title": "A Short Title", "authors": [], "block": "block"}
-    instance = Instance(
-        papers={
-            "p1": {**base, "sourced_paper_id": "p1", "year": 2010, "source_uris": uris_1},
-            "p2": {**base, "sourced_paper_id": "p2", "year": 2020, "source_uris": uris_2},
+    raw_payload = json.dumps(
+        {
+            "papers": {
+                "p1": {**base, "sourced_paper_id": "p1", "year": 2010, "source_uris": uris_1},
+                "p2": {**base, "sourced_paper_id": "p2", "year": 2020, "source_uris": uris_2},
+            }
         }
     )
+    instance = Instance.parse_raw(raw_payload)
     dataset = PDData(instance.dict()["papers"], name="timo_uri_check", mode="inference", n_jobs=1)
     assert dataset.get_constraint("p1", "p2") == expected
     block_rules = _BlockConstraints(dataset, ["p1", "p2"])
@@ -164,14 +171,20 @@ def test_predict_one_source_uris_ordinary_and_incremental(predictor):
         ({"source_uris": []}, {"source_uris": []}, 2),
         ({"source_uris": [""]}, {"source_uris": [""]}, 2),
         ({"source_uris": ["   "]}, {"source_uris": ["   "]}, 2),
+        ({"source_uris": [0]}, {"source_uris": [0]}, 2),
+        ({"source_uris": [False]}, {"source_uris": [False]}, 2),
         ({"source_uris": ["https://x.org/1", ""]}, {"source_uris": ["https://y.org/2", ""]}, 2),
         ({"source_uris": [shared_url]}, {"source_uris": [shared_url]}, 1),
     ]:
-        instance = Instance(
-            papers={
-                "p1": {**base, "sourced_paper_id": "p1", "year": 2010, **extra_1},
-                "p2": {**base, "sourced_paper_id": "p2", "year": 2020, **extra_2},
-            }
+        instance = Instance.parse_raw(
+            json.dumps(
+                {
+                    "papers": {
+                        "p1": {**base, "sourced_paper_id": "p1", "year": 2010, **extra_1},
+                        "p2": {**base, "sourced_paper_id": "p2", "year": 2020, **extra_2},
+                    }
+                }
+            )
         )
         prediction = predictor.predict_one(instance).prediction
         assert_partition(prediction, ["p1", "p2"])
