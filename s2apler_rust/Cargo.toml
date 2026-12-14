@@ -1,6 +1,6 @@
 [package]
 name = "s2apler_rust"
-version = "0.4.2"
+version = "0.4.3"
 edition = "2021"
 license = "Apache-2.0"
 
@@ -20,14 +20,11 @@ rayon = "1.10"
 # s2and's extension hashes with aHash too.
 ahash = "0.8"
 
-# Worker threads that allocate in parallel contend for glibc malloc arenas.
-# Musl wheels keep the system allocator (inherited from s2and's setup).
-# Linux aarch64 wheels keep it too: the manylinux2014 cross GCC cannot build mimalloc.
-# macOS keeps it too: mimalloc there stores its thread heap in a fixed, reserved TLS slot, so
-# a second static copy in the process (s2and's extension) shares the slot and both crash.
-# Keep this cfg equal to the global allocator's cfg in src/lib.rs.
-[target.'cfg(not(any(target_env = "musl", target_os = "macos", all(target_os = "linux", target_arch = "aarch64"))))'.dependencies]
-mimalloc = { version = "0.1", default-features = false }
+# Keep the system allocator on every target. Statically linking mimalloc v3 into a dlopen'd
+# Python extension crashes on Linux if the extension is first imported on a short-lived thread
+# (mimalloc treats the dlopen thread as the process main thread, tears down `theap_main` when
+# that thread exits, and segfaults in `_mi_subproc` when a later thread reuses its pthread id);
+# on macOS, two static mimalloc copies (s2and + s2apler) also collide on a fixed TLS slot.
 
 [build-dependencies]
 sha2 = "0.10"

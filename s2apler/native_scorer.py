@@ -10,6 +10,7 @@ path through every tree, so `predict_proba` scores each distinct one once.
 
 import logging
 import math
+import threading
 import weakref
 from collections import defaultdict
 from typing import Any, Dict, List, Optional, Set
@@ -21,6 +22,25 @@ from s2and.runtime import load_s2and_rust_extension
 from s2apler.runtime import load_s2apler_rust_extension
 
 logger = logging.getLogger("s2apler")
+
+
+def _preload_s2and_on_main_thread() -> None:
+    """Initialize s2and's native extension on the main thread when available.
+
+    Published s2and 1.0.0b* wheels statically link mimalloc v3, which segfaults on Linux if the
+    extension is first dlopen'd on a short-lived thread that exits (e.g. FastAPI TestClient's
+    portal thread) and a later thread reuses that pthread id. Preloading on the main thread
+    keeps mimalloc's main-thread heap alive for the process lifetime.
+    """
+    if threading.current_thread() is not threading.main_thread():
+        return
+    try:
+        load_s2and_rust_extension()
+    except RuntimeError:
+        pass
+
+
+_preload_s2and_on_main_thread()
 
 # LightGBM's decision_type bits: 1 marks a categorical split; bits 2-3 hold the missing type.
 _CATEGORICAL_SPLIT = 1

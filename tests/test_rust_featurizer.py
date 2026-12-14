@@ -2,6 +2,8 @@
 
 from collections import Counter
 from itertools import combinations
+import subprocess
+import sys
 from types import ModuleType
 
 import numpy as np
@@ -256,3 +258,38 @@ def test_unpreprocessed_papers_fail_clearly():
     paper = next(iter(unicode_papers().papers.values()))._replace(title_ngram_text=None)
     with pytest.raises(ValueError, match="preprocess"):
         rust_paper_record(paper, _Interner())
+
+
+def test_short_lived_threads_can_load_and_use_extension():
+    """First-importing the native extension on a thread that exits must not crash later threads.
+
+    Previously, statically linking mimalloc v3 into `_s2apler_rust` segfaulted in `_mi_subproc`
+    on Linux once the first loader thread exited and a subsequent thread reused its pthread id.
+    """
+    script = "\n".join(
+        [
+            "from concurrent.futures import ThreadPoolExecutor",
+            "import numpy as np",
+            "from s2apler.runtime import load_s2apler_rust_extension",
+            "",
+            "def run(n):",
+            "    native = load_s2apler_rust_extension()",
+            "    title = ([1, 2], [False, False], [False, False], [], [], 'titleone')",
+            "    counter = (b'', b'', 'title one'.encode('utf-32-le'), b'')",
+            "    record = (counter, [], 2020.0, title, (False,) * 5, None)",
+            "    featurizer = native.PaperFeaturizer([record] * n)",
+            "    assert len(featurizer) == n",
+            "    idx = np.arange(n, dtype=np.uint32)",
+            "    rev = idx[::-1].copy()",
+            "    features = featurizer.featurize(idx, rev, num_threads=2)",
+            "    assert features.shape == (n, 18)",
+            "    first, groups = native.distinct_bin_rows(features, [[0.5]] * 18, num_threads=2)",
+            "    assert len(first) >= 1 and len(groups) == n",
+            "",
+            "for n in (2, 968, 968, 256):",
+            "    with ThreadPoolExecutor(1) as pool:",
+            "        pool.submit(run, n).result()",
+        ]
+    )
+    result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=False)
+    assert result.returncode == 0, f"returncode={result.returncode}\nstdout={result.stdout}\nstderr={result.stderr}"
