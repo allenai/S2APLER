@@ -197,13 +197,27 @@ pub(crate) fn jaro_winkler_ascii(s1: &[u8], s2: &[u8]) -> f64 {
             let mut positions = [0u64; 256];
             let mut matched2 = [0u64; 1];
             let mut matched1 = [false; 128];
-            jaro_winkler_with_bufs(s1, s2, 1, &mut positions, &mut matched2, &mut matched1[..len1])
+            jaro_winkler_with_bufs(
+                s1,
+                s2,
+                1,
+                &mut positions,
+                &mut matched2,
+                &mut matched1[..len1],
+            )
         }
         2 if len1 <= 256 => {
             let mut positions = [0u64; 512];
             let mut matched2 = [0u64; 2];
             let mut matched1 = [false; 256];
-            jaro_winkler_with_bufs(s1, s2, 2, &mut positions, &mut matched2, &mut matched1[..len1])
+            jaro_winkler_with_bufs(
+                s1,
+                s2,
+                2,
+                &mut positions,
+                &mut matched2,
+                &mut matched1[..len1],
+            )
         }
         _ => {
             let mut positions = vec![0u64; 256 * words];
