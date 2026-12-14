@@ -11,6 +11,9 @@ from os.path import join
 from typing import Optional, List, Dict, Union
 from pydantic import BaseModel, BaseSettings, Field, validator
 from s2apler.data import PDData, _clean_source_uris
+from s2apler.native_scorer import _preload_s2and_on_main_thread
+
+_preload_s2and_on_main_thread()
 
 
 class Author(BaseModel):

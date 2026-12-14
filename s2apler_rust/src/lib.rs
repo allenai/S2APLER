@@ -26,17 +26,6 @@ use counter::{CounterData, MAX_EXACT_COUNT};
 use paper_features::{pair_features, PaperRecord, NUM_FEATURES};
 use rayon_pool::install_with_optional_rayon_pool;
 
-// Parallel readers allocate on worker threads; with glibc malloc that slows
-// later kernels through arena contention, and mimalloc avoids it.
-// Cargo.toml explains the targets that keep the system allocator.
-#[cfg(not(any(
-    target_env = "musl",
-    target_os = "macos",
-    all(target_os = "linux", target_arch = "aarch64")
-)))]
-#[global_allocator]
-static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
-
 /// An n-gram counter: interned ids and counts from Python, or the text for Rust to count.
 ///
 /// The text is UTF-32-LE code points of the string Python's n-gram functions would read.

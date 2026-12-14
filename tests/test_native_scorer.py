@@ -1,5 +1,7 @@
 import os
 import pickle
+import subprocess
+import sys
 
 import lightgbm as lgb
 import numpy as np
@@ -218,3 +220,33 @@ def test_grouping_turns_off_where_bins_do_not_decide_the_path():
     )
     for model in (zero_missing, linear, categorical):
         assert split_thresholds(model.booster_.model_to_string()) is None
+
+
+def test_main_thread_import_keeps_native_scorer_safe_across_short_lived_threads():
+    """Importing s2apler.timo.interface on the main thread preloads s2and's extension safely."""
+    script = "\n".join(
+        [
+            "from concurrent.futures import ThreadPoolExecutor",
+            "import lightgbm as lgb",
+            "import numpy as np",
+            "import s2apler.timo.interface  # preloads s2and's Rust extension on the main thread",
+            "from s2apler.native_scorer import NativeLightGBMClassifier",
+            "",
+            "rng = np.random.default_rng(0)",
+            "X = rng.random((200, 4))",
+            "y = (X[:, 0] > 0.5).astype(int)",
+            "clf = lgb.LGBMClassifier(n_estimators=5, random_state=0, verbose=-1).fit(X, y)",
+            "model_text = clf.booster_.model_to_string()",
+            "",
+            "def run(n):",
+            "    native = NativeLightGBMClassifier(model_text, num_threads=1)",
+            "    probs = native.predict_proba(np.zeros((n, 4), dtype=np.float64))",
+            "    assert probs.shape == (n, 2)",
+            "",
+            "for n in (2, 1000, 1000):",
+            "    with ThreadPoolExecutor(1) as pool:",
+            "        pool.submit(run, n).result()",
+        ]
+    )
+    result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=False)
+    assert result.returncode == 0, f"returncode={result.returncode}\nstdout={result.stdout}\nstderr={result.stderr}"

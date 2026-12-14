@@ -39,24 +39,18 @@ fn advance_block(pv: &mut u64, mv: &mut u64, eq: u64, hin: i32, high: u64) -> i3
     hout
 }
 
-/// Levenshtein distance between byte strings, by Myers' bit-vector algorithm (Hyyrö's blocks).
-pub(crate) fn levenshtein_ascii(a: &[u8], b: &[u8]) -> usize {
-    if a == b {
-        return 0;
-    }
-    let (pattern, text) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+fn levenshtein_with_bufs(
+    pattern: &[u8],
+    text: &[u8],
+    blocks: usize,
+    peq: &mut [u64],
+    pv: &mut [u64],
+    mv: &mut [u64],
+) -> usize {
     let m = pattern.len();
-    if m == 0 {
-        return text.len();
-    }
-    let blocks = m.div_ceil(64);
-    // Row positions where each byte occurs in the pattern, one bit per row.
-    let mut peq = vec![0u64; 256 * blocks];
     for (row, &byte) in pattern.iter().enumerate() {
         peq[byte as usize * blocks + row / 64] |= 1u64 << (row % 64);
     }
-    let mut pv = vec![!0u64; blocks];
-    let mut mv = vec![0u64; blocks];
     let last_row = 1u64 << ((m - 1) % 64);
     let mut score = m as isize;
     for &byte in text {
@@ -76,21 +70,55 @@ pub(crate) fn levenshtein_ascii(a: &[u8], b: &[u8]) -> usize {
     score as usize
 }
 
-/// jellyfish's `jaro_winkler_similarity` (without long-tolerance) on byte strings, with bitsets.
-pub(crate) fn jaro_winkler_ascii(s1: &[u8], s2: &[u8]) -> f64 {
-    let (len1, len2) = (s1.len(), s2.len());
-    if len1 == 0 || len2 == 0 {
-        return 0.0;
+/// Levenshtein distance between byte strings, by Myers' bit-vector algorithm (Hyyrö's blocks).
+pub(crate) fn levenshtein_ascii(a: &[u8], b: &[u8]) -> usize {
+    if a == b {
+        return 0;
     }
+    let (pattern, text) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    let m = pattern.len();
+    if m == 0 {
+        return text.len();
+    }
+    let blocks = m.div_ceil(64);
+    // Row positions where each byte occurs in the pattern, one bit per row.
+    // Keep common title lengths (<= 128 non-space bytes) on the stack to avoid per-pair mallocs.
+    match blocks {
+        1 => {
+            let mut peq = [0u64; 256];
+            let mut pv = [!0u64; 1];
+            let mut mv = [0u64; 1];
+            levenshtein_with_bufs(pattern, text, 1, &mut peq, &mut pv, &mut mv)
+        }
+        2 => {
+            let mut peq = [0u64; 512];
+            let mut pv = [!0u64; 2];
+            let mut mv = [0u64; 2];
+            levenshtein_with_bufs(pattern, text, 2, &mut peq, &mut pv, &mut mv)
+        }
+        _ => {
+            let mut peq = vec![0u64; 256 * blocks];
+            let mut pv = vec![!0u64; blocks];
+            let mut mv = vec![0u64; blocks];
+            levenshtein_with_bufs(pattern, text, blocks, &mut peq, &mut pv, &mut mv)
+        }
+    }
+}
+
+fn jaro_winkler_with_bufs(
+    s1: &[u8],
+    s2: &[u8],
+    words: usize,
+    positions: &mut [u64],
+    matched2: &mut [u64],
+    matched1: &mut [bool],
+) -> f64 {
+    let (len1, len2) = (s1.len(), s2.len());
     let min_len = len1.min(len2);
     let search_range = (len1.max(len2) / 2).saturating_sub(1);
-    let words = len2.div_ceil(64);
-    let mut positions = vec![0u64; 256 * words];
     for (j, &byte) in s2.iter().enumerate() {
         positions[byte as usize * words + j / 64] |= 1u64 << (j % 64);
     }
-    let mut matched2 = vec![0u64; words];
-    let mut matched1 = vec![false; len1];
     let mut common = 0usize;
     for (i, &byte) in s1.iter().enumerate() {
         let low = i.saturating_sub(search_range);
@@ -155,6 +183,49 @@ pub(crate) fn jaro_winkler_ascii(s1: &[u8], s2: &[u8]) -> f64 {
         }
     }
     weight
+}
+
+/// jellyfish's `jaro_winkler_similarity` (without long-tolerance) on byte strings, with bitsets.
+pub(crate) fn jaro_winkler_ascii(s1: &[u8], s2: &[u8]) -> f64 {
+    let (len1, len2) = (s1.len(), s2.len());
+    if len1 == 0 || len2 == 0 {
+        return 0.0;
+    }
+    let words = len2.div_ceil(64);
+    match words {
+        1 if len1 <= 128 => {
+            let mut positions = [0u64; 256];
+            let mut matched2 = [0u64; 1];
+            let mut matched1 = [false; 128];
+            jaro_winkler_with_bufs(
+                s1,
+                s2,
+                1,
+                &mut positions,
+                &mut matched2,
+                &mut matched1[..len1],
+            )
+        }
+        2 if len1 <= 256 => {
+            let mut positions = [0u64; 512];
+            let mut matched2 = [0u64; 2];
+            let mut matched1 = [false; 256];
+            jaro_winkler_with_bufs(
+                s1,
+                s2,
+                2,
+                &mut positions,
+                &mut matched2,
+                &mut matched1[..len1],
+            )
+        }
+        _ => {
+            let mut positions = vec![0u64; 256 * words];
+            let mut matched2 = vec![0u64; words];
+            let mut matched1 = vec![false; len1];
+            jaro_winkler_with_bufs(s1, s2, words, &mut positions, &mut matched2, &mut matched1)
+        }
+    }
 }
 
 /// `text::prefix_dist` on byte strings: common prefix and suffix lengths, without allocating.
@@ -247,14 +318,23 @@ mod tests {
 
     #[test]
     fn handle_empty_and_block_boundary_strings() {
-        let long = "x".repeat(64);
-        let longer = "x".repeat(65);
+        let b64 = "x".repeat(64);
+        let b65 = "x".repeat(65);
+        let b128 = "ab".repeat(64);
+        let b129 = format!("{b128}c");
+        let b256 = "abcd".repeat(64);
+        let b257 = format!("{b256}e");
         for (a, b) in [
             ("", ""),
             ("", "abc"),
             ("abc", ""),
             ("a", "a"),
-            (long.as_str(), longer.as_str()),
+            (b64.as_str(), b65.as_str()),
+            (b128.as_str(), b129.as_str()),
+            (b256.as_str(), b257.as_str()),
+            (b64.as_str(), b129.as_str()),
+            (b129.as_str(), b64.as_str()),
+            (b257.as_str(), b128.as_str()),
         ] {
             assert_eq!(
                 levenshtein_ascii(a.as_bytes(), b.as_bytes()),
