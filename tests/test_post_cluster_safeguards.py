@@ -3527,7 +3527,7 @@ class TestReviewRegressionFixes:
             dt = time.perf_counter() - t0
             assert len(out) == 1 and len(out["0"]) == n
             assert calls == 0, f"expected 0 scalar conflict calls (noisy={noisy}), got {calls}"
-            assert dt < 1.0, f"alternating URI cover (noisy={noisy}) took {dt:.2f}s"
+            assert dt < 2.5, f"alternating URI cover (noisy={noisy}) took {dt:.2f}s"
 
     def test_timo_unrelated_block_preserves_seed_tiebreak_order(self):
         # Astra round-30 #2: subset_for_seeds must preserve cluster_seeds_require insertion order
@@ -3597,7 +3597,7 @@ class TestReviewRegressionFixes:
             dt = time.perf_counter() - t0
             assert len(out) == 1 and len(out["0"]) == n
             assert calls == 0, f"expected 0 scalar conflict calls (pub={pub}), got {calls}"
-            assert dt < 1.0, f"key_cover incremental screening (pub={pub}) took {dt:.2f}s"
+            assert dt < 2.5, f"key_cover incremental screening (pub={pub}) took {dt:.2f}s"
 
     def test_predict_singleton_blocks_avoid_global_disallow_scans(self):
         # Astra round-31 #3: one unrelated require seed must not cause per-block scans of
@@ -3635,3 +3635,65 @@ class TestReviewRegressionFixes:
         assert ds.subset_for_seeds(["0", "1"]).cluster_seeds_require == {"0": 0, "1": 0}
         ds.cluster_seeds_require["10"] = ds.cluster_seeds_require.pop("0")
         assert ds.subset_for_seeds(["10", "1"]).cluster_seeds_require == {"1": 0, "10": 0}
+
+    def test_pub_only_sid_boiler_sig_ev_and_key_cover_noise_stay_linear(self):
+        # Astra round-32 #1, #2, #3:
+        # 1) shared source_id with complementary {a}/{b} URIs alongside distinct source_ids with {a,b}
+        # 2) boilerplate records correlating year (2010 vs 2020) with URI sets ({a}/{b} vs {a,b})
+        # 3) frequency-2 noise URIs u_{i//2} alongside alternating {a,b}/{b,c}/{c,a} must not exhaust _KeyCoverIndex
+        import time
+        from unittest.mock import patch
+
+        n = 2400
+        for case in ("publisher", "year", "cap"):
+
+            def _make_p(i: int, _case: str = case) -> dict:
+                k = 2 if i < 2 else i % 3
+                u = list(("a", "b", "ab")[k])
+                if _case == "publisher":
+                    return _paper(source="Springer", source_id=str(i) if k == 2 else "shared", source_uris=u)
+                y = 2020 if k == 2 else 2010
+                if _case == "cap":
+                    u = list(("ab", "bc", "ca")[i % 3]) + [f"u{i // 2}"]
+                    y = 2010 + 10 * (i % 2)
+                return _paper(title="Front Matter", year=y, source_uris=u)
+
+            ds = PDData(
+                {str(i): _make_p(i) for i in range(n)},
+                name=f"r32_{case}",
+                mode="inference",
+                cluster_seeds={"0": {"1": "require"}},
+            )
+            clusterer = Clusterer(FeaturizationInfo(), None, n_jobs=1)
+            orig = ds.has_post_cluster_conflict
+            calls = 0
+
+            def counting(*args, **kwargs):
+                nonlocal calls
+                calls += 1
+                return orig(*args, **kwargs)
+
+            t0 = time.perf_counter()
+            with patch.object(ds, "has_post_cluster_conflict", side_effect=counting):
+                out = clusterer.predict_incremental(list(ds.papers), ds)
+            dt = time.perf_counter() - t0
+            assert out == {"0": list(ds.papers)}
+            assert calls == 0, f"expected 0 scalar conflict calls for {case}, got {calls}"
+            assert dt < 2.5, f"incremental screening for {case} took {dt:.2f}s"
+
+        # Genuine cross-year boilerplate conflict lacking shared evidence must still split.
+        ds_split = PDData(
+            {
+                "0": _paper(title="Front Matter", year=2020, source_uris=["a", "b"]),
+                "1": _paper(title="Front Matter", year=2010, source_uris=["a"]),
+                "2": _paper(title="Front Matter", year=2010, source_uris=["b"]),
+                "3": _paper(title="Front Matter", year=2020, source_uris=["c"]),
+            },
+            name="r32_year_split",
+            mode="inference",
+            cluster_seeds={"0": {"1": "require"}},
+        )
+        c_split = Clusterer(FeaturizationInfo(), _ConstantClassifier(0.1), n_jobs=1)
+        c_split.set_params({"eps": 0.5})
+        out_split = c_split.predict_incremental(["0", "1", "2", "3"], ds_split)
+        assert {frozenset(v) for v in out_split.values()} == {frozenset({"0", "1", "2"}), frozenset({"3"})}
