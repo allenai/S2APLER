@@ -15,8 +15,10 @@ from s2apler.consts import LARGE_DISTANCE, LARGE_INTEGER
 from s2apler.native_scorer import NativeLightGBMClassifier, _NativeBatchScorer, scoring_classifier
 from s2and.thread_config import resolve_n_jobs
 
-from typing import Dict, Optional, Any, Union, List, Tuple, Set, Iterator, cast
+from typing import Dict, Optional, Any, Union, List, Tuple, Set, Iterator, Iterable, cast
 from collections import defaultdict
+import os
+import pickle
 import warnings
 from functools import partial
 from itertools import chain, combinations
@@ -35,7 +37,8 @@ import lightgbm as lgb
 from sklearn.metrics import precision_recall_fscore_support
 from sklearn.base import clone
 from sklearn.base import TransformerMixin, BaseEstimator
-from sklearn.exceptions import EfficiencyWarning
+from sklearn.exceptions import EfficiencyWarning, InconsistentVersionWarning
+from sklearn.preprocessing import LabelEncoder
 
 logger = logging.getLogger("s2apler")
 
@@ -96,6 +99,28 @@ def _split_null_title_papers(
         {block_key: sorted(paper_ids) for block_key, paper_ids in titled.items()},
         {block_key: sorted(paper_ids) for block_key, paper_ids in null_titled.items()},
     )
+
+
+def load_clusterer(path: Union[str, os.PathLike[str]]) -> "Clusterer":
+    """Load a pickled S2APLER clusterer, refreshing any legacy sklearn LabelEncoder cleanly."""
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore",
+            message=r"Trying to unpickle estimator LabelEncoder from version .*",
+            category=InconsistentVersionWarning,
+        )
+        with open(path, "rb") as f:
+            clusterer = pickle.load(f)["clusterer"]
+    for attr in ("classifier", "nameless_classifier"):
+        clf = getattr(clusterer, attr, None)
+        if clf is None:
+            continue
+        le = getattr(clf, "_le", None)
+        if isinstance(le, LabelEncoder) and hasattr(le, "classes_"):
+            refreshed = LabelEncoder()
+            refreshed.classes_ = np.array(le.classes_, copy=True)
+            setattr(clf, "_le", refreshed)
+    return clusterer
 
 
 def _join_clusters_by_ids(
@@ -418,8 +443,58 @@ def _refine_conflicting_clusters(
                     continue
                 sub_offset = a * m - a * (a + 1) // 2 + (b - a - 1)
                 sub_dists[sub_offset] = zero
-        disallow = np.asarray(LARGE_DISTANCE, dtype=sub_dists.dtype)
+        # Propagate conflicts across records in this cluster that share a direct work ID
+        # (DOI, PMID, arXiv ID) so a third-party copy of work B cannot land in work A's subcluster.
+        id_parent = list(range(m))
+
+        def _id_find(x: int) -> int:
+            while id_parent[x] != x:
+                id_parent[x] = id_parent[id_parent[x]]
+                x = id_parent[x]
+            return x
+
+        seen_work_id: Dict[Tuple[str, str], int] = {}
+        for local_idx, pid in enumerate(member_pids):
+            paper = dataset.papers[pid]
+            for key in (
+                (("doi", paper.doi) if paper.doi else None),
+                (("pmid", paper.pmid) if paper.pmid else None),
+                (("arxiv_id", paper.arxiv_id) if paper.arxiv_id else None),
+            ):
+                if key is None:
+                    continue
+                first_idx = seen_work_id.get(key)
+                if first_idx is None:
+                    seen_work_id[key] = local_idx
+                else:
+                    ra, rb = _id_find(first_idx), _id_find(local_idx)
+                    if ra != rb:
+                        id_parent[rb] = ra
+
+        id_groups: Dict[int, List[int]] = defaultdict(list)
+        for local_idx in range(m):
+            id_groups[_id_find(local_idx)].append(local_idx)
+
+        require_seeds = {} if ignore_cluster_seeds else dataset.cluster_seeds_require
+        propagated_conflicts: Set[Tuple[int, int]] = set(conflicts)
         for a, b in conflicts:
+            ra, rb = _id_find(a), _id_find(b)
+            if ra == rb:
+                continue
+            for x in id_groups[ra]:
+                pid_x = member_pids[x]
+                for y in id_groups[rb]:
+                    pid_y = member_pids[y]
+                    if partial_supervision and (
+                        (pid_x, pid_y) in partial_supervision or (pid_y, pid_x) in partial_supervision
+                    ):
+                        continue
+                    if pid_x in require_seeds and require_seeds[pid_x] == require_seeds.get(pid_y):
+                        continue
+                    propagated_conflicts.add((x, y) if x < y else (y, x))
+
+        disallow = np.asarray(LARGE_DISTANCE, dtype=sub_dists.dtype)
+        for a, b in propagated_conflicts:
             sub_offset = a * m - a * (a + 1) // 2 + (b - a - 1)
             sub_dists[sub_offset] = disallow
 
@@ -1092,22 +1167,55 @@ class Clusterer:
             else:
                 labels = [0] * len(titled_paper_ids)
 
+            if self.use_default_constraints_as_supervision and len(titled_paper_ids) > 1:
+                joined_titled = _join_clusters_by_ids(
+                    titled_paper_ids,
+                    labels,
+                    dataset,
+                    first_null_label=max(labels, default=-1) + 1,
+                    join_titled=True,
+                    dont_merge_cluster_seeds=self.dont_merge_cluster_seeds,
+                )
+                if joined_titled != labels:
+                    refined_titled = _refine_conflicting_clusters(
+                        titled_paper_ids,
+                        joined_titled,
+                        distances,
+                        dataset,
+                        lambda: self.set_params(cluster_model_params, clone_flag=True),
+                        partial_supervision,
+                        ignore_cluster_seeds=incremental_dont_use_cluster_seeds,
+                    )
+                    if refined_titled != joined_titled:
+                        labels = _join_clusters_by_ids(
+                            titled_paper_ids,
+                            refined_titled,
+                            dataset,
+                            first_null_label=max(refined_titled, default=-1) + 1,
+                            join_titled=True,
+                            dont_merge_cluster_seeds=self.dont_merge_cluster_seeds,
+                        )
+                    else:
+                        labels = joined_titled
+                else:
+                    labels = joined_titled
+
             # Null-title papers skip the model; each starts as a singleton and joins others by ID.
             null_title_paper_ids = block_dict_null_titles.get(block_key, [])
             next_label = max(labels, default=-1) + 1
             paper_ids_for_block = titled_paper_ids + null_title_paper_ids
             labels = labels + list(range(next_label, next_label + len(null_title_paper_ids)))
 
-            # The enforced 0 distance can lose to many large distances under average linkage,
-            # so clusters sharing a DOI, PMID, usable pdf_hash or arXiv id are joined explicitly here.
-            labels = _join_clusters_by_ids(
-                paper_ids_for_block,
-                labels,
-                dataset,
-                first_null_label=next_label,
-                join_titled=self.use_default_constraints_as_supervision,
-                dont_merge_cluster_seeds=self.dont_merge_cluster_seeds,
-            )
+            # Attach null-title papers by ID (they never bridge two titled clusters).
+            if null_title_paper_ids:
+                labels = _join_clusters_by_ids(
+                    paper_ids_for_block,
+                    labels,
+                    dataset,
+                    first_null_label=next_label,
+                    join_titled=False,
+                    dont_merge_cluster_seeds=self.dont_merge_cluster_seeds,
+                )
 
             for paper_id, label in zip(paper_ids_for_block, labels):
                 pred_clusters[str(block_key) + "_" + str(label)].append(paper_id)
@@ -1147,7 +1255,7 @@ class Clusterer:
                 distances[unknown] = scorer.score(left[unknown].astype(np.uint32), right[unknown].astype(np.uint32))
             yield distances
 
-    def predict_incremental(self, block_papers: List[str], dataset: PDData):
+    def predict_incremental(self, block_papers: Iterable[str], dataset: PDData):
         """
         Predict clustering in incremental mode. This assumes that the majority of the labels are passed
         in using the cluster_seeds parameter of the dataset class, and skips work by simply assigning each
@@ -1215,6 +1323,15 @@ class Clusterer:
         seeds = list(cluster_seeds_require)
         if not seeds:
             return {}
+        subcluster_members: Dict[Union[int, str], List[str]] = defaultdict(list)
+        for seed_id, subcluster_id in cluster_seeds_require.items():
+            subcluster_members[subcluster_id].append(seed_id)
+        check_conflicts = self.use_default_constraints_as_supervision and hasattr(dataset, "has_post_cluster_conflict")
+        disallow_partners = (
+            dataset._disallow_partners()
+            if self.use_default_constraints_as_supervision and dataset.cluster_seeds_disallow
+            else {}
+        )
         unassigned = list(dict.fromkeys(paper_id for paper_id in block_papers if paper_id not in cluster_seeds_require))
         distances = chain.from_iterable(self._incremental_distances(dataset, unassigned, seeds))
         for unassigned_paper in unassigned:
@@ -1225,13 +1342,23 @@ class Clusterer:
                     (previous_average * previous_count + next(distances)) / (previous_count + 1),
                     previous_count + 1,
                 )
+            disallowed_for_paper = disallow_partners.get(unassigned_paper, ())
             best_cluster_id = None
             best_dist = float("inf")
             for cluster_id, (average_dist, _) in cluster_dists.items():
-                if average_dist < best_dist and average_dist < self.cluster_model.eps:
-                    best_cluster_id = cluster_id
-                    best_dist = average_dist
+                if average_dist >= best_dist or average_dist >= self.cluster_model.eps:
+                    continue
+                members_in_cluster = subcluster_members[cluster_id]
+                if disallowed_for_paper and any(member in disallowed_for_paper for member in members_in_cluster):
+                    continue
+                if check_conflicts and any(
+                    dataset.has_post_cluster_conflict(unassigned_paper, member) for member in members_in_cluster
+                ):
+                    continue
+                best_cluster_id = cluster_id
+                best_dist = average_dist
             if best_cluster_id is not None:
+                subcluster_members[best_cluster_id].append(unassigned_paper)
                 # undo the reclustering step
                 if best_cluster_id in recluster_map:
                     best_cluster_id = recluster_map[best_cluster_id]

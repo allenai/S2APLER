@@ -6,11 +6,11 @@ You must provide a wrapper around your model, as well
 as a definition of the objects it expects, and those it returns.
 """
 
-import pickle
 from os.path import join
 from typing import Optional, List, Dict, Union
 from pydantic import BaseModel, BaseSettings, Field, validator
 from s2apler.data import PDData, _clean_source_uris
+from s2apler.model import load_clusterer
 from s2apler.native_scorer import _preload_s2and_on_main_thread
 
 _preload_s2and_on_main_thread()
@@ -137,8 +137,7 @@ class Predictor:
         model ready for inference. This operation is performed only once
         during the application life-cycle.
         """
-        with open(join(self._artifacts_dir, "prod_model.pickle"), "rb") as f:
-            self.clusterer = pickle.load(f)["clusterer"]
+        self.clusterer = load_clusterer(join(self._artifacts_dir, "prod_model.pickle"))
         if self._config.eps is not None:
             self.clusterer.set_params({"eps": self._config.eps})
         self.clusterer.use_default_constraints_as_supervision = self._config.use_default_constraints_as_supervision
@@ -164,7 +163,7 @@ class Predictor:
         # returned no clusters at all. Seeds that only disallow pairs keep the normal path, which
         # applies them as constraints.
         if dataset.cluster_seeds_require:
-            out = self.clusterer.predict_incremental(dataset.papers, dataset)
+            out = self.clusterer.predict_incremental(list(dataset.papers), dataset)
         else:
             out = self.clusterer.predict(dataset.get_blocks(), dataset)[0]
         return Prediction(prediction=out)

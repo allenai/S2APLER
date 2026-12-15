@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import os
+import warnings
+
 import numpy as np
 import pytest
+from sklearn.exceptions import InconsistentVersionWarning
+from sklearn.preprocessing import LabelEncoder
 
 from s2apler.consts import LARGE_DISTANCE
 from s2apler.data import PDData, _work_doi, normalize_doi
 from s2apler.featurizer import FeaturizationInfo
-from s2apler.model import Clusterer, _join_clusters_by_ids
+from s2apler.model import Clusterer, _join_clusters_by_ids, load_clusterer
 from s2apler.text import is_publisher, source_key
 
 
@@ -567,3 +572,258 @@ class TestGuardedIdJoinAndHeaders:
             },
         )
         assert groups == {frozenset({"acm1", "sp1"}), frozenset({"acm2", "sp2"})}
+
+    def test_post_join_refinement_splits_transitive_doi_bridge_and_keeps_pdfs(self):
+        # Third-party Unpaywall record for Part 2 lands in Part 1's initial cluster, while
+        # UChicago Part 2 sits in another cluster. Direct DOI join bridges both clusters into
+        # one conflicting cluster; post-join refinement must split Part 1 from Part 2 and keep
+        # each PDF attached to its own part.
+        papers = {
+            "pub1": _paper(
+                title="The Search for Common Ground, Part 1",
+                authors=[("Nancy", "Davis")],
+                year=1993,
+                doi="10.1086/293524",
+                source="UChicago",
+                source_id="10.1086/293524",
+                pdf_hash="pdf1",
+            ),
+            "unp1": _paper(
+                title="The Search for Common Ground, Part 1 Review",
+                authors=[("Nancy", "Davis")],
+                year=1993,
+                doi="10.1086/293524",
+                source="Unpaywall",
+                source_id="10.1086/293524",
+            ),
+            "pdf1": _paper(
+                title="The Search for Common Ground , Part 1 *",
+                authors=[("N", "Davist")],
+                year=2010,
+                source="MergedPDFExtraction",
+                pdf_hash="pdf1",
+            ),
+            "pub2": _paper(
+                title="The Search for Common Ground, Part 2",
+                authors=[("Nancy", "Davis")],
+                year=1993,
+                doi="10.1086/293551",
+                source="UChicago",
+                source_id="10.1086/293551",
+                pdf_hash="pdf2",
+            ),
+            "unp2": _paper(
+                title="The Search for Common Ground, Part 2 Review",
+                authors=[("Nancy", "Davis")],
+                year=1993,
+                doi="10.1086/293551",
+                source="Unpaywall",
+                source_id="10.1086/293551",
+            ),
+            "pdf2": _paper(
+                title="The Search for Common Ground , Part 2 *",
+                authors=[("N", "Davist")],
+                year=2010,
+                source="MergedPDFExtraction",
+                pdf_hash="pdf2",
+            ),
+        }
+        dataset = PDData(papers, name="test", mode="inference")
+        # Initial linkage puts {pub1, unp1, unp2} together (dist 0.1), {pub2, pdf2} together
+        # (dist 0.0 via pdf2), and leaves pdf1 alone (high distance to unp1).
+        groups = _cluster_with_dists(
+            dataset,
+            {
+                ("pub1", "unp1"): 0.0,
+                ("pub2", "unp2"): 0.0,
+                ("pub1", "pdf1"): 0.0,
+                ("pub2", "pdf2"): 0.0,
+                ("pub1", "unp2"): 0.1,
+                ("unp1", "unp2"): 0.1,
+                ("pub1", "pub2"): 0.8,
+                ("unp1", "pub2"): 0.8,
+                ("unp1", "pdf1"): 0.99,
+                ("unp2", "pdf1"): 0.99,
+                ("pub2", "pdf1"): 0.99,
+                ("pdf1", "pdf2"): 0.99,
+                ("pub1", "pdf2"): 0.9,
+                ("unp1", "pdf2"): 0.9,
+                ("unp2", "pdf2"): 0.6,
+            },
+        )
+        assert groups == {
+            frozenset({"pub1", "unp1", "pdf1"}),
+            frozenset({"pub2", "unp2", "pdf2"}),
+        }
+
+
+class _ConstantClassifier:
+    def __init__(self, distance: float):
+        self.distance = distance
+
+    def predict_proba(self, features: np.ndarray) -> np.ndarray:
+        vals = np.full(len(features), self.distance, dtype=float)
+        return np.column_stack((vals, 1.0 - vals))
+
+
+class TestIncrementalConflictParity:
+    def test_incremental_blocks_conflicting_attachment_to_seed_cluster(self):
+        papers = {
+            "s1": _paper(
+                title="Annual Review, Part 1",
+                authors=[("Alice", "Smith")],
+                year=2020,
+                doi="10.1086/1001",
+                source="UChicago",
+                source_id="10.1086/1001",
+            ),
+            "s2": _paper(
+                title="Annual Review, Part 1",
+                authors=[("Alice", "Smith")],
+                year=2020,
+                doi="10.1086/1001",
+                source="Crossref",
+            ),
+            "u1": _paper(
+                title="Annual Review, Part 2",
+                authors=[("Alice", "Smith")],
+                year=2020,
+                doi="10.1086/1002",
+                source="UChicago",
+                source_id="10.1086/1002",
+            ),
+        }
+        dataset = PDData(
+            papers,
+            name="inc_conflict",
+            mode="inference",
+            cluster_seeds={"s1": {"s2": "require"}},
+        )
+        clusterer = Clusterer(
+            FeaturizationInfo(),
+            _ConstantClassifier(0.05),
+            n_jobs=1,
+            use_default_constraints_as_supervision=True,
+        )
+        clusterer.set_params({"eps": 0.5})
+        out = clusterer.predict_incremental(["s1", "s2", "u1"], dataset)
+        assert {frozenset(g) for g in out.values()} == {frozenset({"s1", "s2"}), frozenset({"u1"})}
+
+    def test_incremental_blocks_mutually_conflicting_unassigned_in_same_seed_cluster(self):
+        papers = {
+            "s1": _paper(title="Clinical Notes", authors=[("A", "Brown")], year=2015, source="Crossref"),
+            "s2": _paper(title="Clinical Notes", authors=[("A", "Brown")], year=2015, source="MAG"),
+            "u1": _paper(
+                title="Clinical Notes",
+                authors=[("A", "Brown")],
+                year=2015,
+                doi="10.1001/a",
+                source="Springer",
+                source_id="10.1001/a",
+            ),
+            "u2": _paper(
+                title="Clinical Notes",
+                authors=[("B", "Green")],
+                year=2021,
+                doi="10.1001/b",
+                source="Springer",
+                source_id="10.1001/b",
+            ),
+        }
+        dataset = PDData(
+            papers,
+            name="inc_mutual",
+            mode="inference",
+            cluster_seeds={"s1": {"s2": "require"}},
+        )
+        clusterer = Clusterer(
+            FeaturizationInfo(),
+            _ConstantClassifier(0.05),
+            n_jobs=1,
+            use_default_constraints_as_supervision=True,
+        )
+        clusterer.set_params({"eps": 0.5})
+        out = clusterer.predict_incremental(["s1", "s2", "u1", "u2"], dataset)
+        groups = {frozenset(g) for g in out.values()}
+        assert frozenset({"s1", "s2", "u1"}) in groups
+        assert frozenset({"u2"}) in groups
+
+    def test_incremental_blocks_disallow_partner_in_large_seed_cluster(self):
+        papers = {f"s{i}": _paper(title="Shared Title", authors=[("A", "Smith")], year=2020) for i in range(5)}
+        papers["u1"] = _paper(title="Shared Title", authors=[("A", "Smith")], year=2020)
+        dataset = PDData(
+            papers,
+            name="inc_disallow_large",
+            mode="inference",
+            cluster_seeds={
+                "s0": {"s1": "require", "s2": "require", "s3": "require", "s4": "require"},
+                "u1": {"s0": "disallow"},
+            },
+        )
+        # Even with 4 seeds at 0.05 and only 1 disallowed seed (average < eps), u1 must stay out.
+        clusterer = Clusterer(
+            FeaturizationInfo(),
+            _ConstantClassifier(0.05),
+            n_jobs=1,
+            use_default_constraints_as_supervision=True,
+        )
+        clusterer.set_params({"eps": 0.5})
+        out = clusterer.predict_incremental(["s0", "s1", "s2", "s3", "s4", "u1"], dataset)
+        assert {frozenset(g) for g in out.values()} == {
+            frozenset({"s0", "s1", "s2", "s3", "s4"}),
+            frozenset({"u1"}),
+        }
+
+    def test_incremental_skips_conflict_guard_when_supervision_disabled(self):
+        papers = {
+            "s1": _paper(
+                title="Annual Review, Part 1",
+                authors=[("Alice", "Smith")],
+                year=2020,
+                doi="10.1086/1001",
+                source="UChicago",
+                source_id="10.1086/1001",
+            ),
+            "s2": _paper(
+                title="Annual Review, Part 1",
+                authors=[("Alice", "Smith")],
+                year=2020,
+                doi="10.1086/1001",
+                source="Crossref",
+            ),
+            "u1": _paper(
+                title="Annual Review, Part 2",
+                authors=[("Alice", "Smith")],
+                year=2020,
+                doi="10.1086/1002",
+                source="UChicago",
+                source_id="10.1086/1002",
+            ),
+        }
+        dataset = PDData(
+            papers,
+            name="inc_no_sup",
+            mode="inference",
+            cluster_seeds={"s1": {"s2": "require"}},
+        )
+        clusterer = Clusterer(
+            FeaturizationInfo(),
+            _ConstantClassifier(0.05),
+            n_jobs=1,
+            use_default_constraints_as_supervision=False,
+        )
+        clusterer.set_params({"eps": 0.5})
+        out = clusterer.predict_incremental(["s1", "s2", "u1"], dataset)
+        assert {frozenset(g) for g in out.values()} == {frozenset({"s1", "s2", "u1"})}
+
+
+@pytest.mark.skipif(not os.path.exists("data/prod_model.pickle"), reason="needs the tracked production model")
+def test_load_clusterer_silences_legacy_label_encoder_warning_and_refreshes_le():
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        clusterer = load_clusterer("data/prod_model.pickle")
+    inconsistent = [w for w in caught if issubclass(w.category, InconsistentVersionWarning)]
+    assert inconsistent == []
+    le = getattr(clusterer.classifier, "_le", None)
+    assert isinstance(le, LabelEncoder)
+    assert np.array_equal(le.classes_, np.array([0.0, 1.0]))
