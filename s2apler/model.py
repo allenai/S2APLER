@@ -667,28 +667,30 @@ def _reattach_conflicts(
 
 
 def _propagated_cannot_links(
-    block_paper_ids: List[str],
+    titled_paper_ids: List[str],
+    null_title_paper_ids: List[str],
     dataset: PDData,
     partial_supervision: Dict[Tuple[str, str], Union[int, float]],
     *,
     dont_merge_cluster_seeds: bool = True,
     ignore_cluster_seeds: bool = False,
+    check_null_title_conflicts: bool = True,
 ) -> Optional[Tuple[Dict[str, int], Dict[int, Set[int]]]]:
     """Build compact O(|seeds|) component-level cannot-links implied by must-links + cannot-links.
 
     Returns (comp_of, comp_cannot_adj) where comp_of maps each participating paper to its must-link
     component ID and comp_cannot_adj[ca] lists component IDs that cannot merge with ca. Avoids
-    materializing the O(|comp_a| * |comp_b|) Cartesian product of paper pairs.
+    materializing O(|comp_a| * |comp_b|) or O(|require_groups|^2) pair sets.
     """
     has_req = (not ignore_cluster_seeds) and bool(dataset.cluster_seeds_require)
     has_dis = bool(dataset.cluster_seeds_disallow)
     has_ps = bool(partial_supervision)
     if not (has_req or has_ps):
         return None
-    if not (has_dis or has_ps or (dont_merge_cluster_seeds and has_req)):
-        return None
 
+    block_paper_ids = titled_paper_ids + null_title_paper_ids
     block_set = set(block_paper_ids)
+    titled_set = set(titled_paper_ids)
     direct_cannot: Set[Tuple[str, str]] = set()
     if has_dis:
         for pa, pb in dataset.cluster_seeds_disallow:
@@ -719,8 +721,8 @@ def _propagated_cannot_links(
         if ra != rb:
             ml_parent[rb] = ra
 
-    req_groups: Dict[int, List[str]] = defaultdict(list)
     if has_req:
+        req_groups: Dict[int, List[str]] = defaultdict(list)
         for pid in block_paper_ids:
             cid = dataset.cluster_seeds_require.get(pid)
             if cid is not None:
@@ -739,18 +741,10 @@ def _propagated_cannot_links(
     if not ml_parent:
         return None
 
-    if dont_merge_cluster_seeds and len(req_groups) > 1 and ps_zero_linked:
-        req_items = list(req_groups.values())
-        for i in range(len(req_items)):
-            for j in range(i + 1, len(req_items)):
-                pa, pb = req_items[i][0], req_items[j][0]
-                direct_cannot.add((pa, pb) if pa < pb else (pb, pa))
-
-    if not direct_cannot:
-        return None
-
     root_to_cid: Dict[str, int] = {}
     comp_sizes: Dict[int, int] = defaultdict(int)
+    comp_has_titled: Set[int] = set()
+    comp_null_members: Dict[int, List[str]] = defaultdict(list)
     for pid in ml_parent:
         r = _find(pid)
         cid = root_to_cid.get(r)
@@ -758,6 +752,10 @@ def _propagated_cannot_links(
             cid = len(root_to_cid)
             root_to_cid[r] = cid
         comp_sizes[cid] += 1
+        if pid in titled_set:
+            comp_has_titled.add(cid)
+        else:
+            comp_null_members[cid].append(pid)
 
     comp_cannot_adj: Dict[int, Set[int]] = defaultdict(set)
     singleton_cids: Dict[str, int] = {}
@@ -782,6 +780,66 @@ def _propagated_cannot_links(
             continue
         comp_cannot_adj[ca].add(cb)
         comp_cannot_adj[cb].add(ca)
+
+    # If a non-seeded titled paper is zero-linked to a require-seeded paper, keep it apart from
+    # titled papers carrying a different require seed (only touches titled papers with distinct seeds,
+    # never enumerating O(|require_groups|^2) over titleless require groups).
+    if dont_merge_cluster_seeds and has_req and ps_zero_linked and titled_paper_ids:
+        titled_seed_to_cids: Dict[int, Set[int]] = defaultdict(set)
+        inherited_titled_cids: Dict[int, Set[int]] = defaultdict(set)
+        comp_req_seeds: Dict[int, Set[int]] = defaultdict(set)
+        for pid in ml_parent:
+            seed = dataset.cluster_seeds_require.get(pid)
+            if seed is not None:
+                comp_req_seeds[root_to_cid[_find(pid)]].add(seed)
+        for pid in titled_paper_ids:
+            if pid in ml_parent:
+                cid = root_to_cid[_find(pid)]
+                seeds = comp_req_seeds.get(cid)
+                if seeds:
+                    for seed in seeds:
+                        titled_seed_to_cids[seed].add(cid)
+                    if pid not in dataset.cluster_seeds_require:
+                        inherited_titled_cids[cid].update(seeds)
+        for cid, my_seeds in inherited_titled_cids.items():
+            for other_seed, other_cids in titled_seed_to_cids.items():
+                if other_seed in my_seeds:
+                    continue
+                for other_cid in other_cids:
+                    if other_cid != cid:
+                        comp_cannot_adj[cid].add(other_cid)
+                        comp_cannot_adj[other_cid].add(cid)
+
+    # If a null-title paper c is must-linked to a titled paper b, and c has a post-cluster conflict
+    # with another titled paper a outside c's component, keep a separate from b during titled clustering
+    # so the final null-title must-link pass cannot unite conflicting (a, c).
+    if (
+        check_null_title_conflicts
+        and titled_paper_ids
+        and comp_null_members
+        and hasattr(dataset, "has_post_cluster_conflict")
+    ):
+        mixed_nulls = [
+            (cid, null_pid)
+            for cid, null_pids in comp_null_members.items()
+            if cid in comp_has_titled
+            for null_pid in null_pids
+        ]
+        if mixed_nulls:
+            titled_idx = _GroupConflictIndex()
+            for t_pid in titled_paper_ids:
+                titled_idx.add(t_pid, dataset)
+            for cid, null_pid in mixed_nulls:
+                if not titled_idx.conflicts_with_paper(null_pid, dataset, ignore_cluster_seeds=ignore_cluster_seeds):
+                    continue
+                for t_pid in titled_paper_ids:
+                    if t_pid in ml_parent and root_to_cid[_find(t_pid)] == cid:
+                        continue
+                    if dataset.has_post_cluster_conflict(t_pid, null_pid):
+                        ca = _cid_for(t_pid)
+                        if ca != cid:
+                            comp_cannot_adj[ca].add(cid)
+                            comp_cannot_adj[cid].add(ca)
 
     if not comp_cannot_adj:
         return None
@@ -2730,12 +2788,17 @@ class Clusterer:
         for block_key in all_block_keys:
             titled_paper_ids = block_dict.get(block_key, [])
             null_title_paper_ids = block_dict_null_titles.get(block_key, [])
+            effective_ignore_seeds = (
+                incremental_dont_use_cluster_seeds or not self.use_default_constraints_as_supervision
+            )
             cannot_link_components = _propagated_cannot_links(
-                titled_paper_ids + null_title_paper_ids,
+                titled_paper_ids,
+                null_title_paper_ids,
                 dataset,
                 partial_supervision,
                 dont_merge_cluster_seeds=self.dont_merge_cluster_seeds,
-                ignore_cluster_seeds=incremental_dont_use_cluster_seeds,
+                ignore_cluster_seeds=effective_ignore_seeds,
+                check_null_title_conflicts=self.use_default_constraints_as_supervision,
             )
             if len(titled_paper_ids) > 1:
                 if block_key not in dists:
@@ -2867,7 +2930,7 @@ class Clusterer:
                     first_null_label=next_label,
                     join_titled=False,
                     dont_merge_cluster_seeds=self.dont_merge_cluster_seeds,
-                    ignore_cluster_seeds=incremental_dont_use_cluster_seeds,
+                    ignore_cluster_seeds=effective_ignore_seeds,
                     partial_supervision=partial_supervision,
                     cannot_link_components=cannot_link_components,
                 )

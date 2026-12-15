@@ -1998,3 +1998,77 @@ class TestReviewRegressionFixes:
             tracemalloc.stop()
         assert len(pred) == 1 + small_n
         assert peak < 6 * 1024 * 1024, f"skewed PDF join peaked at {peak / (1024 * 1024):.1f} MiB"
+
+    def test_titleless_must_link_does_not_restore_prohibited_publisher_conflict(self):
+        # Astra round-11 #1: titled Springer a + titled Grobid b sharing PDF h + titleless Springer c
+        # must-linked to b must separate into {a} and {b, c} rather than merging {a, b, c}.
+        clusterer = Clusterer(
+            FeaturizationInfo(),
+            _ConstantClassifier(0.9),
+            n_jobs=1,
+            use_default_constraints_as_supervision=True,
+        )
+        clusterer.set_params({"eps": 0.5})
+        for mode in ("require", "ps0"):
+            papers = {
+                "a": _paper(source="Springer", source_id="A", pdf_hash="h"),
+                "b": _paper(source="Grobid", pdf_hash="h"),
+                "c": _paper(title=None, source="Springer", source_id="C", pdf_hash=None),
+            }
+            seeds = {"b": {"c": "require"}} if mode == "require" else None
+            psup: dict[tuple[str, str], int | float] = {("b", "c"): 0.0} if mode == "ps0" else {}
+            ds = PDData(papers, cluster_seeds=seeds, name=f"null_ml_pub_{mode}", mode="inference")
+            assert ds.has_post_cluster_conflict("a", "c")
+            pred, _ = clusterer.predict({"b": ["a", "b", "c"]}, ds, partial_supervision=psup)
+            assert {frozenset(g) for g in pred.values()} == {frozenset({"a"}), frozenset({"b", "c"})}
+
+    def test_many_titleless_require_groups_with_one_ps0_pair_uses_linear_memory(self):
+        # Astra round-11 #2: 1,024 independent titleless require groups plus 1 zero-distance
+        # supervision pair must not enumerate O(N^2) pairs between require groups (~80 MiB).
+        import tracemalloc
+
+        n_groups = 1024
+        papers = {}
+        seeds = {}
+        for i in range(n_groups):
+            papers[f"g{i}_0"] = _paper(title=None)
+            papers[f"g{i}_1"] = _paper(title=None)
+            seeds[f"g{i}_0"] = {f"g{i}_1": "require"}
+        papers["x0"] = _paper(title=None)
+        papers["x1"] = _paper(title=None)
+        ds = PDData(papers, cluster_seeds=seeds, name="many_req_one_ps0", mode="inference")
+        clusterer = Clusterer(
+            FeaturizationInfo(),
+            _ConstantClassifier(0.9),
+            n_jobs=1,
+            use_default_constraints_as_supervision=True,
+        )
+        clusterer.set_params({"eps": 0.5})
+        tracemalloc.start()
+        try:
+            pred, _ = clusterer.predict({"b": list(papers)}, ds, partial_supervision={("x0", "x1"): 0.0})
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        assert len(pred) == n_groups + 1
+        assert peak < 4 * 1024 * 1024, f"many-require-group prediction peaked at {peak / (1024 * 1024):.1f} MiB"
+
+    def test_unrelated_titleless_paper_does_not_reenable_disabled_require_seeds(self):
+        # Astra round-11 #3: when use_default_constraints_as_supervision=False, adding an unrelated
+        # titleless paper must not cause the null-title pass to apply disabled require seeds.
+        clusterer = Clusterer(
+            FeaturizationInfo(),
+            _ConstantClassifier(0.9),
+            n_jobs=1,
+            use_default_constraints_as_supervision=False,
+        )
+        clusterer.set_params({"eps": 0.5})
+        for with_null in (False, True):
+            papers = {"a": _paper(title="Alpha"), "b": _paper(title="Beta"), "c": _paper(title="Charlie")}
+            if with_null:
+                papers["x"] = _paper(title=None)
+            ds = PDData(
+                papers, cluster_seeds={"a": {"b": "require"}}, name=f"disabled_req_{with_null}", mode="inference"
+            )
+            pred, _ = clusterer.predict({"b": list(papers)}, ds)
+            assert {frozenset(g) for g in pred.values()} == {frozenset({k}) for k in papers}
