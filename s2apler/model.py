@@ -1047,28 +1047,142 @@ def _join_clusters_by_ids(
     # Resolve explicit must-links (require seeds and zero-distance partial_supervision) before
     # optional pdf_hash bridges so greedy PDF attachment cannot split a must-link component.
     # Explicit must-links may join titled clusters transitively (e.g. a - b(null) - c).
+    explicit_ml_edges: List[Tuple[str, str]] = []
     if not ignore_cluster_seeds and dataset.cluster_seeds_require:
-        by_req: Dict[int, List[int]] = defaultdict(list)
-        for pid, lbl in zip(paper_ids, labels):
+        by_req: Dict[int, List[str]] = defaultdict(list)
+        for pid in paper_ids:
             cid = dataset.cluster_seeds_require.get(pid)
             if cid is not None:
-                by_req[cid].append(lbl)
-        for req_labels in by_req.values():
-            if len(req_labels) > 1:
-                first_lbl = req_labels[0]
-                for other_lbl in req_labels[1:]:
-                    union(first_lbl, other_lbl, may_join_titled=True, pdf=None)
+                by_req[cid].append(pid)
+        for req_pids in by_req.values():
+            if len(req_pids) > 1:
+                first_pid = req_pids[0]
+                for other_pid in req_pids[1:]:
+                    explicit_ml_edges.append((first_pid, other_pid))
     if partial_supervision:
         for (pid_a, pid_b), dist_val in partial_supervision.items():
             if dist_val == 0 and pid_a in label_of and pid_b in label_of and pid_a != pid_b:
-                union(label_of[pid_a], label_of[pid_b], may_join_titled=True, pdf=None)
+                explicit_ml_edges.append((pid_a, pid_b))
     if join_titled and must_link_ctx is not None and must_link_ctx.comp_titled:
         for t_pids in must_link_ctx.comp_titled.values():
-            present = [label_of[pid] for pid in t_pids if pid in label_of]
+            present = [pid for pid in t_pids if pid in label_of]
             if len(present) > 1:
-                first_lbl = present[0]
-                for other_lbl in present[1:]:
-                    union(first_lbl, other_lbl, may_join_titled=True, pdf=None)
+                first_pid = present[0]
+                for other_pid in present[1:]:
+                    explicit_ml_edges.append((first_pid, other_pid))
+
+    blocked_ml_edges: List[Tuple[str, str]] = []
+    for pid_a, pid_b in explicit_ml_edges:
+        la, lb = label_of[pid_a], label_of[pid_b]
+        if find(la) != find(lb):
+            if not union(la, lb, may_join_titled=True, pdf=None):
+                blocked_ml_edges.append((pid_a, pid_b))
+
+    next_detached_titled = -1
+    if blocked_ml_edges:
+        # An explicit must-link can fail when incompatible bystanders sit in the endpoints' existing
+        # clusters (e.g. DOI/model merges). Detach any internally consistent must-link component
+        # into its own cluster so explicit must-links beat implicit heuristic attachments.
+        inherited_seeds = must_link_ctx.inherited_req_seeds if must_link_ctx is not None else {}
+
+        def _direct_pair_conflicts(pa: str, pb: str) -> bool:
+            if pb in partners.get(pa, ()):
+                return True
+            if dont_merge_cluster_seeds:
+                sa = dataset.cluster_seeds_require.get(pa)
+                if sa is None:
+                    sa = inherited_seeds.get(pa)
+                sb = dataset.cluster_seeds_require.get(pb)
+                if sb is None:
+                    sb = inherited_seeds.get(pb)
+                if sa is not None and sb is not None and sa != sb:
+                    return True
+            if comp_cannot_adj:
+                ca, cb = comp_of.get(pa), comp_of.get(pb)
+                if ca is not None and cb is not None and cb in comp_cannot_adj.get(ca, ()):
+                    return True
+            return False
+
+        ml_adj: Dict[str, List[str]] = defaultdict(list)
+        for pa, pb in explicit_ml_edges:
+            if not _direct_pair_conflicts(pa, pb):
+                ml_adj[pa].append(pb)
+                ml_adj[pb].append(pa)
+
+        detached_any = False
+        visited_ml: Set[str] = set()
+        pid_to_pos = {pid: idx for idx, pid in enumerate(paper_ids)}
+        for pa, pb in blocked_ml_edges:
+            if find(label_of[pa]) == find(label_of[pb]) or _direct_pair_conflicts(pa, pb):
+                continue
+            if pa in visited_ml:
+                continue
+            comp_nodes: List[str] = []
+            stack = [pa]
+            visited_ml.add(pa)
+            while stack:
+                cur = stack.pop()
+                comp_nodes.append(cur)
+                for nxt in ml_adj.get(cur, ()):
+                    if nxt not in visited_ml:
+                        visited_ml.add(nxt)
+                        stack.append(nxt)
+            if len({find(label_of[p]) for p in comp_nodes}) <= 1:
+                continue
+            comp_set = set(comp_nodes)
+            consistent = not any(other in comp_set for p in comp_nodes if p in partners for other in partners[p])
+            if consistent and dont_merge_cluster_seeds:
+                comp_seeds: Set[int] = set()
+                for p in comp_nodes:
+                    s = dataset.cluster_seeds_require.get(p)
+                    if s is None:
+                        s = inherited_seeds.get(p)
+                    if s is not None:
+                        comp_seeds.add(s)
+                        if len(comp_seeds) > 1:
+                            consistent = False
+                            break
+            if consistent and comp_cannot_adj:
+                cids = {comp_of[p] for p in comp_nodes if p in comp_of}
+                if any(not comp_cannot_adj[c].isdisjoint(cids) for c in cids if c in comp_cannot_adj):
+                    consistent = False
+            if not consistent:
+                continue
+            if not detached_any:
+                labels = labels.copy()
+                detached_any = True
+            if any(label_of[p] < first_null_label for p in comp_nodes):
+                new_lbl = next_detached_titled
+                next_detached_titled -= 1
+            else:
+                new_lbl = max(parent, default=first_null_label - 1) + 1
+                if new_lbl < first_null_label:
+                    new_lbl = first_null_label
+            parent[new_lbl] = new_lbl
+            for p in comp_nodes:
+                label_of[p] = new_lbl
+                labels[pid_to_pos[p]] = new_lbl
+
+        if detached_any:
+            seeded.clear()
+            for paper_id in partners:
+                seeded[find(label_of[paper_id])].append(paper_id)
+            require_seeds.clear()
+            if dont_merge_cluster_seeds:
+                for paper_id, label in label_of.items():
+                    root = find(label)
+                    seed = dataset.cluster_seeds_require.get(paper_id)
+                    if seed is not None:
+                        require_seeds[root].add(seed)
+                    inh = inherited_seeds.get(paper_id)
+                    if inh is not None:
+                        require_seeds[root].add(inh)
+            ml_comps.clear()
+            if comp_cannot_adj:
+                for paper_id, label in label_of.items():
+                    cid = comp_of.get(paper_id)
+                    if cid is not None:
+                        ml_comps[find(label)].add(cid)
 
     # Populate conflict indices on post-must-link roots (including null-title companions of
     # mixed must-link components during the titled pass, once per component per root).
@@ -1573,8 +1687,28 @@ def _join_clusters_by_ids(
                 if group_indices:
                     group_indices[anchor_root].add(pid, dataset)
 
-    # Number null-only groups consecutively, as before, so unchanged clusters keep their keys.
+    # Number detached negative titled roots and null-only groups cleanly as non-negative ints.
     renumbered: Dict[int, int] = {}
+    if next_detached_titled < -1:
+        pos_titled_max = max((find(lbl) for lbl in labels if 0 <= find(lbl) < first_null_label), default=-1)
+        neg_map: Dict[int, int] = {}
+        next_titled = pos_titled_max + 1
+        for lbl in labels:
+            r = find(lbl)
+            if r < 0 and r not in neg_map:
+                neg_map[r] = next_titled
+                next_titled += 1
+        null_base = max(first_null_label, next_titled)
+        joined = []
+        for lbl in labels:
+            root = find(lbl)
+            if root < 0:
+                root = neg_map[root]
+            elif root >= first_null_label:
+                root = renumbered.setdefault(root, null_base + len(renumbered))
+            joined.append(root)
+        return joined
+
     joined = []
     for label in labels:
         root = find(label)
@@ -2545,17 +2679,25 @@ def _refine_conflicting_clusters(
                 gid_of[local_idx] = gid
             n_groups = len(root_to_gid)
             group_conflict = np.zeros((n_groups, n_groups), dtype=bool)
-            ci_hit, cj_hit = _condensed_offsets_to_pairs(np.flatnonzero(conflict_mask), m)
-            ci = gid_of[ci_hit]
-            cj = gid_of[cj_hit]
-            diff_group = ci != cj
-            if diff_group.any():
-                ci_d, cj_d = ci[diff_group], cj[diff_group]
-                group_conflict[ci_d, cj_d] = True
-                group_conflict[cj_d, ci_d] = True
+            any_group_conflict = False
+            for left, right, start in _condensed_pair_chunks(m, 65_536):
+                cm_chunk = conflict_mask[start : start + len(left)]
+                if not cm_chunk.any():
+                    continue
+                ci = gid_of[left[cm_chunk]]
+                cj = gid_of[right[cm_chunk]]
+                diff_group = ci != cj
+                if diff_group.any():
+                    ci_d, cj_d = ci[diff_group], cj[diff_group]
+                    group_conflict[ci_d, cj_d] = True
+                    group_conflict[cj_d, ci_d] = True
+                    any_group_conflict = True
+            if any_group_conflict:
                 propagated_mask = conflict_mask.copy()
                 for left, right, start in _condensed_pair_chunks(m, 65_536):
                     propagated_mask[start : start + len(left)] |= group_conflict[gid_of[left], gid_of[right]]
+            del group_conflict
+            if any_group_conflict:
                 if require_seeds:
                     req_buckets: Dict[int, List[int]] = defaultdict(list)
                     for idx, pid in enumerate(member_pids):
@@ -2579,6 +2721,10 @@ def _refine_conflicting_clusters(
                             propagated_mask[ia * m - ia * (ia + 1) // 2 + (ib - ia - 1)] = False
 
         sub_model = make_cluster_model()
+        if isinstance(sub_model, FastCluster):
+            sub_model.preserve_input = False
+            if sub_model.linkage == "single":
+                sub_model.linkage = "average"
         eps_val = float(getattr(sub_model, "eps", 1.0))
         large_sep = max(float(LARGE_DISTANCE), float(m) * float(m) * max(100.0, eps_val * 10.0))
         sub_dists[propagated_mask] = large_sep
@@ -2612,7 +2758,6 @@ def _refine_conflicting_clusters(
             for idx in range(m):
                 ml_comps[_ml_find(idx)].append(idx)
 
-            conflict_adj: Optional[Dict[int, Set[int]]] = None
             next_sub_lbl = max(sub_labels, default=-1) + 1
             for comp in ml_comps.values():
                 if len(comp) < 2:
@@ -2620,19 +2765,21 @@ def _refine_conflicting_clusters(
                 comp_lbls = set(sub_labels[idx] for idx in comp)
                 if len(comp_lbls) <= 1:
                     continue
-                if conflict_adj is None:
-                    conflict_adj = defaultdict(set)
-                    ci_adj, cj_adj = _condensed_offsets_to_pairs(np.flatnonzero(conflict_mask), m)
-                    for ci_p, cj_p in zip(ci_adj.tolist(), cj_adj.tolist()):
-                        conflict_adj[ci_p].add(cj_p)
-                        conflict_adj[cj_p].add(ci_p)
                 # Gather only the must-link component into a conflict-free target label (or a fresh
                 # label if every existing candidate label contains a conflicting bystander).
                 comp_set = set(comp)
                 target_lbl: Optional[int] = None
                 for cand_lbl in sorted(comp_lbls):
                     others = [idx for idx, lbl in enumerate(sub_labels) if lbl == cand_lbl and idx not in comp_set]
-                    if not any(o in conflict_adj.get(c, ()) for c in comp for o in others):
+                    if not any(
+                        conflict_mask[
+                            (c * m - c * (c + 1) // 2 + (o - c - 1))
+                            if c < o
+                            else (o * m - o * (o + 1) // 2 + (c - o - 1))
+                        ]
+                        for c in comp
+                        for o in others
+                    ):
                         target_lbl = cand_lbl
                         break
                 if target_lbl is None:

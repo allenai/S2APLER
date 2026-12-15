@@ -2273,3 +2273,79 @@ class TestReviewRegressionFixes:
             tracemalloc.stop()
         assert len(pred) == 1
         assert peak < 20 * 1024 * 1024, f"titled conflict screening peaked at {peak / (1024 * 1024):.1f} MiB"
+
+    def test_dense_work_id_conflict_propagation_chunks_offsets_without_spike(self):
+        # Astra round-14 #1: a dense conflicting cluster with two records sharing a PMID must chunk
+        # group-conflict construction rather than expanding all O(n^2) offsets in one allocation.
+        import tracemalloc
+
+        n = 1500
+        papers = {
+            str(i): _paper(source="Springer", source_id=str(i), pdf_hash="h", pmid="123" if i < 2 else None)
+            for i in range(n)
+        }
+        ds = PDData(papers, name="dense_workid_prop_mem", mode="inference")
+        clusterer = Clusterer(FeaturizationInfo(), _ConstantClassifier(0.9), n_jobs=1)
+        clusterer.set_params({"eps": 0.5})
+        tracemalloc.start()
+        try:
+            pred, _ = clusterer.predict(ds.get_blocks(), ds)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        assert len(pred) == n - 1
+        assert peak < 40 * 1024 * 1024, f"dense work-ID conflict propagation peaked at {peak / (1024 * 1024):.1f} MiB"
+
+    def test_disallowed_bystanders_do_not_defeat_explicit_must_links(self):
+        # Astra round-14 #2: disallow(a, d) between DOI bystanders must not defeat require(b, c)
+        # or an explicit zero-distance titleless bridge b - x - c.
+        clusterer = Clusterer(FeaturizationInfo(), _ConstantClassifier(0.9), n_jobs=1)
+        clusterer.set_params({"eps": 0.5})
+
+        papers_req = {
+            k: _paper(doi="10.1000/one" if k < "c" else "10.1000/two", source="Springer", source_id=k) for k in "abcd"
+        }
+        ds_req = PDData(
+            papers_req,
+            name="bystander_require",
+            mode="inference",
+            cluster_seeds={"b": {"c": "require"}, "a": {"d": "disallow"}},
+        )
+        pred_req = {frozenset(g) for g in clusterer.predict(ds_req.get_blocks(), ds_req)[0].values()}
+        assert any({"b", "c"}.issubset(g) for g in pred_req)
+        assert not any({"a", "d"}.issubset(g) for g in pred_req)
+
+        papers_null = {
+            k: _paper(doi="10.1000/one" if k < "c" else "10.1000/two", source="Springer", source_id=k) for k in "abcd"
+        }
+        papers_null["x"] = _paper(title=None)
+        ds_null = PDData(
+            papers_null,
+            name="bystander_null_bridge",
+            mode="inference",
+            cluster_seeds={"a": {"d": "disallow"}},
+        )
+        pred_null = {
+            frozenset(g)
+            for g in clusterer.predict(
+                ds_null.get_blocks(), ds_null, partial_supervision={("b", "x"): 0.0, ("x", "c"): 0.0}
+            )[0].values()
+        }
+        assert any({"b", "x", "c"}.issubset(g) for g in pred_null)
+        assert not any({"a", "d"}.issubset(g) for g in pred_null)
+
+    def test_single_linkage_refinement_respects_hard_disallow_seed(self):
+        # Astra round-14 #3: single linkage chains through a shared-DOI intermediate record even at
+        # arbitrary pairwise separation; conflict refinement must enforce disallow(a, c).
+        ds = PDData(
+            {k: _paper(doi="10.1000/test") for k in "abc"},
+            name="single_linkage_disallow",
+            mode="inference",
+            cluster_seeds={"a": {"c": "disallow"}},
+        )
+        clusterer = Clusterer(FeaturizationInfo(), _ConstantClassifier(0.9), n_jobs=1)
+        clusterer.set_params({"eps": 0.5})
+        clusterer.cluster_model.linkage = "single"
+        pred = {frozenset(g) for g in clusterer.predict(ds.get_blocks(), ds)[0].values()}
+        assert len(pred) == 2
+        assert not any({"a", "c"}.issubset(g) for g in pred)
