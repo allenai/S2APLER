@@ -2,8 +2,16 @@ from __future__ import annotations
 
 from s2apler.eval import b3_precision_recall_fscore
 from s2apler.featurizer import FeaturizationInfo, paper_featurizer
-from s2apler.data import PDData, _BlockConstraints, condensed_offsets
-from s2apler.consts import LARGE_INTEGER
+from s2apler.data import (
+    PDData,
+    _BlockConstraints,
+    _doi_suffix,
+    _is_boilerplate_title,
+    _is_strict_publisher,
+    condensed_offsets,
+)
+from s2apler.text import PDF_SOURCES, source_key
+from s2apler.consts import LARGE_DISTANCE, LARGE_INTEGER
 from s2apler.native_scorer import NativeLightGBMClassifier, _NativeBatchScorer, scoring_classifier
 from s2and.thread_config import resolve_n_jobs
 
@@ -150,7 +158,14 @@ def _join_clusters_by_ids(
         for paper_id, label in label_of.items():
             if paper_id in dataset.cluster_seeds_require:
                 require_seeds[label].add(dataset.cluster_seeds_require[paper_id])
-    constrained = bool(partners) or bool(require_seeds)
+    # A shared pdf_hash can bridge otherwise unrelated publisher/work clusters through
+    # extraction copies. Track group members so pdf_hash bridges can be checked for conflicts.
+    has_conflict_fn = join_titled and hasattr(dataset, "has_post_cluster_conflict")
+    members: Dict[int, List[str]] = defaultdict(list)
+    if has_conflict_fn and any(dataset.papers[pid].pdf_hash for pid in paper_ids):
+        for paper_id, label in label_of.items():
+            members[label].append(paper_id)
+    constrained = bool(partners) or bool(require_seeds) or bool(members)
 
     def find(label: int) -> int:
         while parent[label] != label:
@@ -158,7 +173,16 @@ def _join_clusters_by_ids(
             label = parent[label]
         return label
 
-    def union(label_a: int, label_b: int, may_join_titled: bool):
+    blocked_pdfs: Set[str] = set()
+
+    def pdf_conflict(a: str, b: str) -> bool:
+        if a in dataset.cluster_seeds_require and dataset.cluster_seeds_require[a] == dataset.cluster_seeds_require.get(
+            b
+        ):
+            return False
+        return dataset.has_post_cluster_conflict(a, b)
+
+    def union(label_a: int, label_b: int, may_join_titled: bool, pdf: Optional[str] = None):
         root_a, root_b = find(label_a), find(label_b)
         if root_a == root_b:
             return
@@ -173,28 +197,63 @@ def _join_clusters_by_ids(
         seeds_a, seeds_b = require_seeds.get(root_a), require_seeds.get(root_b)
         if seeds_a and seeds_b and len(seeds_a | seeds_b) > 1:
             return
+        if pdf and members and any(pdf_conflict(a, b) for a in members[root_a] for b in members[root_b]):
+            blocked_pdfs.add(pdf)
+            return
         kept, merged = min(root_a, root_b), max(root_a, root_b)
         parent[merged] = kept
+        if members:
+            members[kept].extend(members.pop(merged))
         if merged in seeded:
             seeded[kept].extend(seeded.pop(merged))
         if merged in require_seeds:
             require_seeds[kept] |= require_seeds.pop(merged)
 
-    # A join refused by a seed leaves several groups behind one key. Then try each, so a
-    # paper the first group refuses can still join another. Without seeds, retrying cannot
-    # change the result: a refused join means both groups hold titled clusters, as does
-    # every other group left behind the key.
+    # Resolve direct work identifiers (doi/pmid/arxiv_id) before pdf_hash links so a noisy
+    # PDF bridge cannot preempt or tangle work-ID groups. When a join is refused by a seed
+    # or PDF conflict, keep all groups behind the key so later papers can still join the right one.
     groups_for_key: Dict[Tuple[str, str], List[int]] = {}
-    for paper_id, label in zip(paper_ids, labels):
-        is_titled = label < first_null_label
-        for key in dataset.id_merge_keys(paper_id):
-            earlier = groups_for_key.get(key, [])
-            for other in earlier:
-                union(other, label, may_join_titled=join_titled and is_titled)
-            if constrained:
-                groups_for_key[key] = list(dict.fromkeys(find(group) for group in [*earlier, label]))
-            elif not earlier:
-                groups_for_key[key] = [label]
+    for by_pdf in (False, True):
+        for paper_id, label in zip(paper_ids, labels):
+            is_titled = label < first_null_label
+            for key in dataset.id_merge_keys(paper_id):
+                if (key[0] == "pdf_hash") != by_pdf:
+                    continue
+                earlier = groups_for_key.get(key, [])
+                for other in earlier:
+                    union(
+                        other,
+                        label,
+                        may_join_titled=join_titled and is_titled,
+                        pdf=key[1] if by_pdf else None,
+                    )
+                if constrained:
+                    groups_for_key[key] = list(dict.fromkeys(find(group) for group in [*earlier, label]))
+                elif not earlier:
+                    groups_for_key[key] = [label]
+
+    # When a pdf_hash bridge was blocked, still attach any unseeded PDF-only extraction
+    # carrying that hash to its single unambiguous non-PDF anchor.
+    if blocked_pdfs:
+        anchors: Dict[str, Set[int]] = defaultdict(set)
+        copies: List[Tuple[int, str]] = []
+        for index, pid in enumerate(paper_ids):
+            paper = dataset.papers[pid]
+            pdf = paper.pdf_hash
+            if not pdf or pdf not in blocked_pdfs or labels[index] >= first_null_label:
+                continue
+            if paper.source not in PDF_SOURCES:
+                anchors[pdf].add(find(labels[index]))
+            elif (
+                pid not in partners
+                and pid not in dataset.cluster_seeds_require
+                and not (paper.doi or paper.pmid or paper.arxiv_id)
+            ):
+                copies.append((index, pdf))
+        labels = labels.copy()
+        for index, pdf in copies:
+            if len(anchors[pdf]) == 1:
+                labels[index] = next(iter(anchors[pdf]))
 
     # Number null-only groups consecutively, as before, so unchanged clusters keep their keys.
     renumbered: Dict[int, int] = {}
@@ -205,6 +264,183 @@ def _join_clusters_by_ids(
             root = renumbered.setdefault(root, first_null_label + len(renumbered))
         joined.append(root)
     return joined
+
+
+def _cluster_conflict_pairs(
+    member_pids: List[str],
+    dataset: PDData,
+    partial_supervision: Dict[Tuple[str, str], Union[int, float]],
+    ignore_cluster_seeds: bool = False,
+) -> List[Tuple[int, int]]:
+    """Return local (i, j) pairs inside one cluster that violate a post-clustering safeguard.
+
+    Uses O(|C|) bucket screening first so non-conflicting clusters pay no pairwise cost.
+    """
+    pub_buckets: Dict[str, List[int]] = defaultdict(list)
+    pub_sids: Dict[str, Set[str]] = defaultdict(set)
+    strict_pub_keys: Set[str] = set()
+    doi_indices: List[Tuple[int, str]] = []
+    doi_suffixes: Set[str] = set()
+    pmid_indices: List[Tuple[int, str]] = []
+    pmids: Set[str] = set()
+    boilerplate_indices: List[int] = []
+    header_buckets: Dict[str, List[int]] = defaultdict(list)
+    header_hashes: Dict[str, Set[str]] = defaultdict(set)
+    notices: List[int] = []
+    non_notices: List[int] = []
+
+    for pos, pid in enumerate(member_pids):
+        paper = dataset.papers[pid]
+        if paper.allow_merge_distinct_ids is not True and isinstance(paper.source_id, str) and paper.source_id.strip():
+            key = source_key(paper.source)
+            if key:
+                pub_buckets[key].append(pos)
+                pub_sids[key].add(paper.source_id.strip())
+                if _is_strict_publisher(paper):
+                    strict_pub_keys.add(key)
+        suffix = _doi_suffix(paper)
+        if suffix is not None:
+            doi_indices.append((pos, suffix))
+            doi_suffixes.add(suffix)
+        if paper.pmid is not None:
+            pmid_indices.append((pos, paper.pmid))
+            pmids.add(paper.pmid)
+        if _is_boilerplate_title(paper.title):
+            boilerplate_indices.append(pos)
+        if pid in dataset.running_headers and paper.title and paper.pdf_hash:
+            header_buckets[paper.title].append(pos)
+            header_hashes[paper.title].add(paper.pdf_hash)
+        if pid in dataset.correction_notices:
+            notices.append(pos)
+        else:
+            non_notices.append(pos)
+
+    candidates: Set[Tuple[int, int]] = set()
+    for key in strict_pub_keys:
+        if len(pub_sids[key]) >= 2:
+            for a, b in combinations(pub_buckets[key], 2):
+                candidates.add((a, b))
+    if len(doi_suffixes) >= 2:
+        for (a, sa), (b, sb) in combinations(doi_indices, 2):
+            if sa != sb:
+                candidates.add((a, b))
+    if len(pmids) >= 2:
+        for (a, pa), (b, pb) in combinations(pmid_indices, 2):
+            if pa != pb:
+                candidates.add((a, b))
+    if len(boilerplate_indices) >= 2:
+        for a, b in combinations(boilerplate_indices, 2):
+            candidates.add((a, b))
+    for title, hashes in header_hashes.items():
+        if len(hashes) >= 2:
+            for a, b in combinations(header_buckets[title], 2):
+                candidates.add((a, b))
+    if notices and non_notices:
+        for a in notices:
+            for b in non_notices:
+                candidates.add((a, b) if a < b else (b, a))
+
+    if not candidates:
+        return []
+
+    require = {} if ignore_cluster_seeds else dataset.cluster_seeds_require
+    conflicts: List[Tuple[int, int]] = []
+    for a, b in sorted(candidates):
+        pid_a, pid_b = member_pids[a], member_pids[b]
+        if partial_supervision and ((pid_a, pid_b) in partial_supervision or (pid_b, pid_a) in partial_supervision):
+            continue
+        if pid_a in require and require[pid_a] == require.get(pid_b):
+            continue
+        if dataset.has_post_cluster_conflict(pid_a, pid_b):
+            conflicts.append((a, b))
+    return conflicts
+
+
+def _refine_conflicting_clusters(
+    titled_paper_ids: List[str],
+    labels: List[int],
+    distances: np.ndarray,
+    dataset: PDData,
+    make_cluster_model: Any,
+    partial_supervision: Dict[Tuple[str, str], Union[int, float]],
+    ignore_cluster_seeds: bool = False,
+) -> List[int]:
+    """Split only clusters that contain a high-confidence conflict, without merging across clusters.
+
+    Re-clusters each conflicting cluster independently using its existing submatrix of pairwise
+    distances with LARGE_DISTANCE on conflicting pairs. Because every output subcluster is a
+    subset of its input cluster, this cannot introduce any cross-cluster merges.
+    """
+    if not hasattr(dataset, "has_post_cluster_conflict"):
+        return labels
+    by_label: Dict[int, List[int]] = defaultdict(list)
+    for idx, label in enumerate(labels):
+        by_label[label].append(idx)
+
+    n = len(titled_paper_ids)
+    refined: Optional[List[int]] = None
+    next_label = max(labels, default=-1) + 1
+
+    for label, positions in by_label.items():
+        m = len(positions)
+        if m < 2:
+            continue
+        member_pids = [titled_paper_ids[i] for i in positions]
+        conflicts = _cluster_conflict_pairs(member_pids, dataset, partial_supervision, ignore_cluster_seeds)
+        if not conflicts:
+            continue
+
+        pos_arr = np.array(positions, dtype=np.int64)
+        i_sub, j_sub = np.triu_indices(m, k=1)
+        sub_dists = distances[condensed_offsets(pos_arr[i_sub], pos_arr[j_sub], n)].copy()
+        conflict_set = set(conflicts)
+        # Keep non-conflicting copies that share an identical long abstract prefix together
+        # when splitting a conflicting cluster, unless that prefix spans conflicting works (boilerplate).
+        abs_buckets: Dict[str, List[int]] = defaultdict(list)
+        for local_idx, pid in enumerate(member_pids):
+            ab = dataset.papers[pid].abstract_ngram_text
+            if ab and len(ab) >= 200:
+                abs_buckets[ab[:200]].append(local_idx)
+        zero = np.asarray(0.0, dtype=sub_dists.dtype)
+        disallow_pairs = set() if ignore_cluster_seeds else dataset.cluster_seeds_disallow
+        for bucket in abs_buckets.values():
+            if len(bucket) < 2:
+                continue
+            if any((a, b) in conflict_set for a, b in combinations(bucket, 2)):
+                continue
+            for a, b in combinations(bucket, 2):
+                pid_a, pid_b = member_pids[a], member_pids[b]
+                if partial_supervision and (
+                    (pid_a, pid_b) in partial_supervision or (pid_b, pid_a) in partial_supervision
+                ):
+                    continue
+                if disallow_pairs and ((pid_a, pid_b) in disallow_pairs or (pid_b, pid_a) in disallow_pairs):
+                    continue
+                sub_offset = a * m - a * (a + 1) // 2 + (b - a - 1)
+                sub_dists[sub_offset] = zero
+        disallow = np.asarray(LARGE_DISTANCE, dtype=sub_dists.dtype)
+        for a, b in conflicts:
+            sub_offset = a * m - a * (a + 1) // 2 + (b - a - 1)
+            sub_dists[sub_offset] = disallow
+
+        sub_model = make_cluster_model()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", category=EfficiencyWarning)
+            sub_model.fit(sub_dists)
+        sub_labels = [int(x) for x in sub_model.labels_]
+        if len(set(sub_labels)) <= 1:
+            continue
+
+        if refined is None:
+            refined = labels.copy()
+        assigned = {sub_labels[0]: label}
+        for orig_idx, sub_label in zip(positions, sub_labels):
+            if sub_label not in assigned:
+                assigned[sub_label] = next_label
+                next_label += 1
+            refined[orig_idx] = assigned[sub_label]
+
+    return refined if refined is not None else labels
 
 
 def _supervision_by_block(
@@ -843,6 +1079,16 @@ class Clusterer:
                         warnings.simplefilter("ignore", category=EfficiencyWarning)
                         cluster_model.fit(distances)
                     labels = [int(label) for label in cluster_model.labels_]
+                if self.use_default_constraints_as_supervision:
+                    labels = _refine_conflicting_clusters(
+                        titled_paper_ids,
+                        labels,
+                        distances,
+                        dataset,
+                        lambda: self.set_params(cluster_model_params, clone_flag=True),
+                        partial_supervision,
+                        ignore_cluster_seeds=incremental_dont_use_cluster_seeds,
+                    )
             else:
                 labels = [0] * len(titled_paper_ids)
 

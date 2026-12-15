@@ -18,6 +18,7 @@ from s2apler.text import (
     TEXT_FUNCTIONS,
     name_text_features,
     year_similarity,
+    PDF_SOURCES,
     PUBLISHER_SOURCES,
     NUMERALS,
     NUMERAL_PRECEDING_WORDS,
@@ -28,8 +29,6 @@ from s2apler.text import (
 logger = logging.getLogger("s2apler")
 
 FeaturesAndLabels = Tuple[np.ndarray, np.ndarray]
-
-PDF_SOURCES = {"MergedPDFExtraction", "ScienceParseMerged", "ScienceParsePlus", "Grobid"}
 
 
 class FeaturizationInfo:

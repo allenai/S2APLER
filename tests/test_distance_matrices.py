@@ -193,9 +193,9 @@ def test_dense_uri_rules_do_not_materialize_pairs(monkeypatch):
     assert actual["b"].tobytes() == expected["b"].tobytes()
 
 
-@pytest.mark.parametrize("identifier", ["doi", "pmid", "pdf_hash"])
-def test_shared_id_skips_pairs_and_linkage(monkeypatch, identifier):
-    papers = {key: {"title": "Paper", "authors": [], "block": "b", identifier: "shared"} for key in "dcba"}
+@pytest.mark.parametrize(("identifier", "value"), [("doi", "10.1/shared"), ("pmid", "shared"), ("pdf_hash", "shared")])
+def test_shared_id_skips_pairs_and_linkage(monkeypatch, identifier, value):
+    papers = {key: {"title": "Paper", "authors": [], "block": "b", identifier: value} for key in "dcba"}
     dataset = PDData(papers, "shared", mode="inference")
     clusterer = Clusterer(FeaturizationInfo(), None, n_jobs=1)
     monkeypatch.setattr("s2apler.model._condensed_pair_chunks", lambda *_: pytest.fail("expanded known pairs"))

@@ -39,6 +39,7 @@ class Paper(BaseModel):
     source: Optional[str] = Field(required=False)
     block: Optional[str] = Field(required=False)
     source_uris: Optional[List[str]] = Field(default=None)
+    allow_merge_distinct_ids: Optional[bool] = Field(default=None)
 
     @validator("source_uris", pre=True)
     def _validate_source_uris(cls, value: object) -> object:
