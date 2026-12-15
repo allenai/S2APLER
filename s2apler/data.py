@@ -313,75 +313,78 @@ def _same_long_abstract(p1: "Paper", p2: "Paper") -> bool:
     return len(wa & wb) / len(wa | wb) >= 0.85
 
 
-def _same_long_abstract_pairs(papers: List["Paper"]) -> Set[Tuple[int, int]]:
-    """Exact index pairs (i < j) with distinct 200-char prefixes that still satisfy Jaccard >= 0.85.
+def _same_long_abstract_matrix(papers: List["Paper"]) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+    """Exact Jaccard >= 0.85 match matrix over unique long-abstract word sets via sparse X @ X.T.
 
-    Callers should combine this with exact 200-char prefix equality for full _same_long_abstract parity.
+    Returns (uid_of, uid_match) where uid_of[i] is the word-set ID (-1 if ineligible) and
+    uid_match[u, v] is True iff word sets u and v have Jaccard >= 0.85. Returns None when
+    exact 200-char prefix equality already covers every eligible pair (e.g. <= 1 distinct prefix).
     """
-    by_word_set: Dict[frozenset[str], List[int]] = defaultdict(list)
-    prefixes: Dict[int, str] = {}
+    from scipy.sparse import csr_matrix, triu
+
+    uid_of = np.full(len(papers), -1, dtype=np.int32)
+    word_set_to_uid: Dict[frozenset[str], int] = {}
+    unique_word_sets: List[frozenset[str]] = []
+    distinct_prefixes: Set[str] = set()
+    eligible_count = 0
+
     for idx, paper in enumerate(papers):
         text = paper.abstract_ngram_text
         if not text or len(text) < 200:
             continue
-        prefixes[idx] = text[:200]
         words = frozenset(text.split())
-        if len(words) >= 25:
-            by_word_set[words].append(idx)
-
-    matched: Set[Tuple[int, int]] = set()
-    # Same word set with differing 200-char prefixes (e.g. reordered sentences) has Jaccard = 1.0.
-    for idxs in by_word_set.values():
-        if len(idxs) > 1 and len({prefixes[i] for i in idxs}) > 1:
-            for pos_a in range(len(idxs)):
-                ia = idxs[pos_a]
-                for pos_b in range(pos_a + 1, len(idxs)):
-                    ib = idxs[pos_b]
-                    if prefixes[ia] != prefixes[ib]:
-                        matched.add((ia, ib) if ia < ib else (ib, ia))
-
-    unique_sets = list(by_word_set.items())
-    if len(unique_sets) < 2:
-        return matched
-
-    doc_freq: Dict[str, int] = defaultdict(int)
-    for words, _ in unique_sets:
-        for word in words:
-            doc_freq[word] += 1
-
-    # Exact prefix filter for Jaccard >= 0.85 over unique abstract word sets.
-    postings: Dict[str, List[int]] = defaultdict(list)
-    for uid, (words, _) in enumerate(unique_sets):
-        ordered = sorted(words, key=lambda token: (doc_freq[token], token))
-        prefix_len = int(len(ordered) * 0.15) + 1
-        for token in ordered[:prefix_len]:
-            postings[token].append(uid)
-
-    seen_uid_pairs: Set[Tuple[int, int]] = set()
-    for uids in postings.values():
-        if len(uids) < 2:
+        if len(words) < 25:
             continue
-        for pos_a in range(len(uids)):
-            ua = uids[pos_a]
-            wa, idxs_a = unique_sets[ua]
-            la = len(wa)
-            for pos_b in range(pos_a + 1, len(uids)):
-                ub = uids[pos_b]
-                upair = (ua, ub) if ua < ub else (ub, ua)
-                if upair in seen_uid_pairs:
-                    continue
-                seen_uid_pairs.add(upair)
-                wb, idxs_b = unique_sets[ub]
-                lb = len(wb)
-                if min(la, lb) / max(la, lb) < 0.85:
-                    continue
-                inter = len(wa & wb)
-                if inter / (la + lb - inter) >= 0.85:
-                    for ia in idxs_a:
-                        for ib in idxs_b:
-                            if prefixes[ia] != prefixes[ib]:
-                                matched.add((ia, ib) if ia < ib else (ib, ia))
-    return matched
+        distinct_prefixes.add(text[:200])
+        eligible_count += 1
+        uid = word_set_to_uid.get(words)
+        if uid is None:
+            uid = len(unique_word_sets)
+            word_set_to_uid[words] = uid
+            unique_word_sets.append(words)
+        uid_of[idx] = uid
+
+    if eligible_count < 2 or len(distinct_prefixes) <= 1:
+        return None
+
+    num_sets = len(unique_word_sets)
+    uid_match = np.zeros((num_sets, num_sets), dtype=bool)
+    np.fill_diagonal(uid_match, True)
+    if num_sets < 2:
+        return uid_of, uid_match
+
+    token_to_col: Dict[str, int] = {}
+    indptr = np.empty(num_sets + 1, dtype=np.int32)
+    indptr[0] = 0
+    total_nnz = sum(len(words) for words in unique_word_sets)
+    indices = np.empty(total_nnz, dtype=np.int32)
+    lengths = np.empty(num_sets, dtype=np.int32)
+    pos = 0
+    for uid, words in enumerate(unique_word_sets):
+        lengths[uid] = len(words)
+        for token in words:
+            col = token_to_col.get(token)
+            if col is None:
+                col = len(token_to_col)
+                token_to_col[token] = col
+            indices[pos] = col
+            pos += 1
+        indptr[uid + 1] = pos
+
+    data = np.ones(total_nnz, dtype=np.int32)
+    doc_term = csr_matrix((data, indices, indptr), shape=(num_sets, len(token_to_col)))
+    # Upper-triangular intersection counts in C++ (avoids quadratic Python loops).
+    upper = triu(doc_term @ doc_term.T, k=1).tocoo()
+    if upper.nnz:
+        inter = upper.data
+        denom = lengths[upper.row] + lengths[upper.col] - inter
+        ok = (inter.astype(np.float64) / denom) >= 0.85
+        if ok.any():
+            rows = upper.row[ok]
+            cols = upper.col[ok]
+            uid_match[rows, cols] = True
+            uid_match[cols, rows] = True
+    return uid_of, uid_match
 
 
 def _shares_work_evidence(p1: "Paper", p2: "Paper") -> bool:

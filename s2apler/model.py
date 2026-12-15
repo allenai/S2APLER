@@ -9,7 +9,7 @@ from s2apler.data import (
     _doi_suffix,
     _is_boilerplate_title,
     _is_strict_publisher,
-    _same_long_abstract_pairs,
+    _same_long_abstract_matrix,
     _short_title,
     _surname,
     _year,
@@ -205,6 +205,7 @@ def _join_clusters_by_ids(
         return label
 
     blocked_pdfs: Set[str] = set()
+    pdf_conflict_cache: Dict[Tuple[int, int, int, int], bool] = {}
 
     def pdf_conflict(a: str, b: str) -> bool:
         if (
@@ -214,6 +215,27 @@ def _join_clusters_by_ids(
         ):
             return False
         return dataset.has_post_cluster_conflict(a, b)
+
+    def groups_conflict_on_pdf(root_a: int, root_b: int) -> bool:
+        lo, hi = (root_a, root_b) if root_a < root_b else (root_b, root_a)
+        group_a, group_b = members[lo], members[hi]
+        cache_key = (lo, hi, len(group_a), len(group_b))
+        cached = pdf_conflict_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        if len(group_a) * len(group_b) <= 64:
+            result = any(pdf_conflict(a, b) for a in group_a for b in group_b)
+        else:
+            combined = group_a + group_b
+            masked = _cluster_conflict_mask(combined, dataset, {}, ignore_cluster_seeds=ignore_cluster_seeds)
+            if masked is None:
+                result = False
+            else:
+                i_sub, j_sub, conflict_mask = masked
+                split = len(group_a)
+                result = bool((conflict_mask & (i_sub < split) & (j_sub >= split)).any())
+        pdf_conflict_cache[cache_key] = result
+        return result
 
     def union(label_a: int, label_b: int, may_join_titled: bool, pdf: Optional[str] = None):
         root_a, root_b = find(label_a), find(label_b)
@@ -230,7 +252,7 @@ def _join_clusters_by_ids(
         seeds_a, seeds_b = require_seeds.get(root_a), require_seeds.get(root_b)
         if seeds_a and seeds_b and len(seeds_a | seeds_b) > 1:
             return
-        if pdf and members and any(pdf_conflict(a, b) for a in members[root_a] for b in members[root_b]):
+        if pdf and members and groups_conflict_on_pdf(root_a, root_b):
             blocked_pdfs.add(pdf)
             return
         kept, merged = min(root_a, root_b), max(root_a, root_b)
@@ -407,14 +429,12 @@ def _cluster_conflict_mask(
             bi, bj = np.triu_indices(len(arr), k=1)
             evidence[condensed_offsets(arr[bi], arr[bj], m)] = True
 
-    same_abs_pairs = _same_long_abstract_pairs(member_papers)
-    if same_abs_pairs:
-        abs_offsets = np.fromiter(
-            (a * m - a * (a + 1) // 2 + (b - a - 1) for a, b in same_abs_pairs),
-            dtype=np.int64,
-            count=len(same_abs_pairs),
-        )
-        evidence[abs_offsets] = True
+    abs_matrix = _same_long_abstract_matrix(member_papers)
+    if abs_matrix is not None:
+        uid_of, uid_match = abs_matrix
+        both_u = (uid_of[i_sub] >= 0) & (uid_of[j_sub] >= 0)
+        if both_u.any():
+            evidence[both_u] |= uid_match[uid_of[i_sub[both_u]], uid_of[j_sub[both_u]]]
 
     no_evidence = ~evidence
     conflict_mask = np.zeros(n_pairs, dtype=bool)
@@ -697,30 +717,39 @@ def _refine_conflicting_clusters(
             sub_model.fit(sub_dists)
         sub_labels = [int(x) for x in sub_model.labels_]
 
-        # Never split papers that share a require seed.
+        # Never split papers that share a require seed or an explicit zero-distance partial_supervision link.
+        must_link_label_groups: List[Set[int]] = []
         if require_seeds:
             seed_to_labels: Dict[int, Set[int]] = defaultdict(set)
             for local_idx, pid in enumerate(member_pids):
                 if pid in require_seeds:
                     seed_to_labels[require_seeds[pid]].add(sub_labels[local_idx])
-            if any(len(lbls) > 1 for lbls in seed_to_labels.values()):
-                lbl_parent = {lbl: lbl for lbl in set(sub_labels)}
+            must_link_label_groups.extend(lbls for lbls in seed_to_labels.values() if len(lbls) > 1)
+        if partial_supervision:
+            pid_to_local = {pid: idx for idx, pid in enumerate(member_pids)}
+            for (pid_a, pid_b), dist_val in partial_supervision.items():
+                if dist_val == 0:
+                    ia = pid_to_local.get(pid_a)
+                    ib = pid_to_local.get(pid_b)
+                    if ia is not None and ib is not None and sub_labels[ia] != sub_labels[ib]:
+                        must_link_label_groups.append({sub_labels[ia], sub_labels[ib]})
+        if must_link_label_groups:
+            lbl_parent = {lbl: lbl for lbl in set(sub_labels)}
 
-                def _lbl_find(x: int) -> int:
-                    while lbl_parent[x] != x:
-                        lbl_parent[x] = lbl_parent[lbl_parent[x]]
-                        x = lbl_parent[x]
-                    return x
+            def _lbl_find(x: int) -> int:
+                while lbl_parent[x] != x:
+                    lbl_parent[x] = lbl_parent[lbl_parent[x]]
+                    x = lbl_parent[x]
+                return x
 
-                for lbls in seed_to_labels.values():
-                    if len(lbls) > 1:
-                        ordered = sorted(lbls)
-                        root0 = _lbl_find(ordered[0])
-                        for other in ordered[1:]:
-                            r = _lbl_find(other)
-                            if r != root0:
-                                lbl_parent[r] = root0
-                sub_labels = [_lbl_find(lbl) for lbl in sub_labels]
+            for lbls in must_link_label_groups:
+                ordered = sorted(lbls)
+                root0 = _lbl_find(ordered[0])
+                for other in ordered[1:]:
+                    r = _lbl_find(other)
+                    if r != root0:
+                        lbl_parent[r] = root0
+            sub_labels = [_lbl_find(lbl) for lbl in sub_labels]
 
         if len(set(sub_labels)) <= 1:
             continue

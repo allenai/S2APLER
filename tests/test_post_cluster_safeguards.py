@@ -1098,3 +1098,122 @@ class TestReviewRegressionFixes:
         assert res is not None
         assert int(res[2].sum()) == n * (n - 1) // 2
         assert elapsed < 2.0, f"conflict screening took {elapsed:.2f}s for {n} boilerplate records"
+
+    def test_refinement_never_splits_zero_distance_partial_supervision_pair(self):
+        # Astra round-2 #1: explicit zero-distance partial_supervision must not be split when
+        # propagated conflicts separate the rest of the two DOI groups.
+        papers = {
+            "a": _paper(title="Short Note", authors=[("Alice", "Smith")], year=2010, doi="10.1000/a"),
+            "b": _paper(title="Short Note", authors=[("Alice", "Smith")], year=2010, doi="10.1000/a"),
+            "c": _paper(title="Short Note", authors=[("Bob", "Jones")], year=2022, doi="10.1000/b"),
+            "d": _paper(title="Short Note", authors=[("Bob", "Jones")], year=2022, doi="10.1000/b"),
+        }
+        dataset = PDData(papers, name="ps_zero_intact", mode="inference")
+        clusterer = Clusterer(
+            FeaturizationInfo(),
+            _ConstantClassifier(0.2),
+            n_jobs=1,
+            use_default_constraints_as_supervision=True,
+        )
+        clusterer.set_params({"eps": 0.5})
+        preds, _ = clusterer.predict(
+            dataset.get_blocks(),
+            dataset,
+            partial_supervision={("b", "c"): 0.0},
+        )
+        groups = {frozenset(g) for g in preds.values()}
+        assert any({"b", "c"}.issubset(g) for g in groups)
+
+    def test_templated_long_abstracts_same_and_differing_prefix_stay_fast(self):
+        # Astra round-2 #2 (22.3s) & Fable round-2 #1 (16.3s): 1,500 Front Matter records with
+        # near-identical templated abstracts (both same-prefix and differing-prefix) stay sub-second.
+        def _tag(num: int) -> str:
+            chars = []
+            for _ in range(4):
+                chars.append(chr(ord("a") + (num % 26)))
+                num //= 26
+            return "".join(chars)
+
+        shared_body = " ".join(f"commonword{_tag(w)}" for w in range(100))
+        n = 1500
+        from s2apler.model import _cluster_conflict_mask
+
+        # Case A: identical 200-char prefix + distinct trailing token (all pairs share prefix).
+        same_prefix_papers = {
+            f"p{i:04d}": _paper(
+                title="Front Matter",
+                authors=[("A", f"Auth{_tag(i)}")],
+                year=2000 + (i % 20),
+                doi=f"10.1000/sp.{i}",
+                pdf_hash=f"pdf_{i}",
+                abstract=f"{shared_body} tail{_tag(i)}",
+                source="Crossref",
+            )
+            for i in range(n)
+        }
+        ds_same = PDData(same_prefix_papers, name="same_prefix_tpl", mode="inference")
+        t0 = time.perf_counter()
+        res_same = _cluster_conflict_mask(sorted(same_prefix_papers), ds_same, {})
+        elapsed_same = time.perf_counter() - t0
+        assert res_same is None
+        assert elapsed_same < 2.0, f"same-prefix templated screen took {elapsed_same:.2f}s"
+
+        # Case B: differing leading tokens + 100 shared words (Jaccard ~0.98 across all pairs).
+        diff_prefix_papers = {
+            f"p{i:04d}": _paper(
+                title="Front Matter",
+                authors=[("A", f"Auth{_tag(i)}")],
+                year=2000 + (i % 20),
+                doi=f"10.1000/dp.{i}",
+                pdf_hash=f"pdf_{i}",
+                abstract=f"volume{_tag(i)} issue{_tag(i % 7)} {shared_body}",
+                source="Crossref",
+            )
+            for i in range(n)
+        }
+        ds_diff = PDData(diff_prefix_papers, name="diff_prefix_tpl", mode="inference")
+        t1 = time.perf_counter()
+        res_diff = _cluster_conflict_mask(sorted(diff_prefix_papers), ds_diff, {})
+        elapsed_diff = time.perf_counter() - t1
+        assert res_diff is None
+        assert elapsed_diff < 2.0, f"differing-prefix templated screen took {elapsed_diff:.2f}s"
+
+    def test_blocked_pdf_bridge_between_large_clusters_is_memoized_and_fast(self):
+        # Fable round-2 #2: two 1,000-paper titled clusters linked by K=40 records sharing a
+        # non-container pdf_hash with one publisher conflict used to rescan |A|*|B| K times (>80s).
+        n_half = 1000
+        k_shared = 40
+        papers = {}
+        pids = []
+        labels = []
+        for i in range(n_half):
+            pid_a = f"a{i:04d}"
+            papers[pid_a] = _paper(
+                title="Paper Cluster A",
+                authors=[("Alice", "Smith")],
+                year=2020,
+                source="ACL" if i == 0 else "Crossref",
+                source_id="acl_a" if i == 0 else f"cr_a_{i}",
+                pdf_hash="shared_bridge_pdf" if i < k_shared // 2 else None,
+            )
+            pids.append(pid_a)
+            labels.append(0)
+        for i in range(n_half):
+            pid_b = f"b{i:04d}"
+            papers[pid_b] = _paper(
+                title="Paper Cluster B",
+                authors=[("Bob", "Jones")],
+                year=2020,
+                source="ACL" if i == 0 else "Crossref",
+                source_id="acl_b" if i == 0 else f"cr_b_{i}",
+                pdf_hash="shared_bridge_pdf" if i < k_shared // 2 else None,
+            )
+            pids.append(pid_b)
+            labels.append(1)
+
+        dataset = PDData(papers, name="large_pdf_bridge", mode="inference")
+        t0 = time.perf_counter()
+        joined = _join_clusters_by_ids(pids, labels, dataset, first_null_label=2, join_titled=True)
+        elapsed = time.perf_counter() - t0
+        assert joined[0] != joined[n_half]
+        assert elapsed < 2.0, f"blocked PDF bridge on 2x{n_half} took {elapsed:.2f}s"
