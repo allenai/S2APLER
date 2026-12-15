@@ -825,7 +825,14 @@ def _row_matches(left: np.ndarray, right: np.ndarray, groups: Dict[int, List[np.
 class _BlockConstraints:
     """Encode paper attributes once and apply get_constraint in reverse priority order."""
 
-    def __init__(self, dataset: "PDData", paper_ids: List[str], *, indexed: bool = True):
+    def __init__(
+        self,
+        dataset: "PDData",
+        paper_ids: List[str],
+        *,
+        indexed: bool = True,
+        disallow_partners: Optional[Dict[str, Set[str]]] = None,
+    ):
         papers = [dataset.papers[str(paper_id)] for paper_id in paper_ids]
         self.source = _codes([paper.source for paper in papers])
         self.publisher = np.array(
@@ -848,7 +855,7 @@ class _BlockConstraints:
         self.disallowed: Dict[int, List[np.ndarray]] = {}
         if indexed and dataset.cluster_seeds_disallow:
             positions = {paper_id: index for index, paper_id in enumerate(paper_ids)}
-            partners = dataset._disallow_partners()
+            partners = disallow_partners if disallow_partners is not None else dataset._disallow_partners()
             for paper_id, index in positions.items():
                 others = sorted(positions[other] for other in partners.get(paper_id, ()) if other in positions)
                 if others:
@@ -1137,15 +1144,9 @@ class PDData:
             if len(matched_pids) > 1:
                 if require_order is not None:
                     matched_pids.sort(key=require_order.__getitem__)
-                elif len(require) <= 4 * len(matched_pids):
+                else:
                     matched_set = set(matched_pids)
                     matched_pids = [pid for pid in require if pid in matched_set]
-                else:
-                    req_ord = self.__dict__.get("_require_order_cache")
-                    if req_ord is None or len(req_ord) != len(require):
-                        req_ord = {pid: idx for idx, pid in enumerate(require)}
-                        self.__dict__["_require_order_cache"] = req_ord
-                    matched_pids.sort(key=req_ord.__getitem__)
             for pid in matched_pids:
                 cid = require[pid]
                 new_cid = cid_map.get(cid)
@@ -1167,7 +1168,6 @@ class PDData:
         else:
             sub.cluster_seeds_disallow = set()
         sub.__dict__.pop("_disallow_partners_cache", None)
-        sub.__dict__.pop("_require_order_cache", None)
         if self.altered_cluster_papers is not None:
             if not scoped_require or not self.altered_cluster_papers:
                 sub.altered_cluster_papers = []

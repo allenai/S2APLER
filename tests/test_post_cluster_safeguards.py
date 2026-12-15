@@ -3554,3 +3554,84 @@ class TestReviewRegressionFixes:
             pred = pr.predict_one(inst).prediction
             u_cluster = next(frozenset(v) for v in pred.values() if "u" in v)
             assert u_cluster == frozenset({"a", "b", "u"}), f"ids={ids} assigned u to {sorted(u_cluster)}"
+
+    def test_key_cover_index_keeps_noisy_publisher_and_boilerplate_uri_families_linear(self):
+        # Astra round-31 #1 & #2: 8+ consecutive noisy {a,b,u_i} variants on publisher records and
+        # alternating {a,b}/{b,c}/{c,a} URI sets on "Front Matter" boilerplate records must screen
+        # in O(N) via _KeyCoverIndex (~4.6s and ~6.7s at 2,400 records before fix).
+        import time
+        from unittest.mock import patch
+
+        for pub in (True, False):
+            n = 2400
+            papers = {
+                str(i): (
+                    _paper(
+                        source="Springer",
+                        source_id=str(i),
+                        source_uris=list(("ab", "bc", "ca")[(i // 8) % 3]) + [f"u{i}"],
+                    )
+                    if pub
+                    else _paper(
+                        title="Front Matter",
+                        year=2010 + 10 * (i % 2),
+                        source_uris=list(("ab", "bc", "ca")[i % 3]),
+                    )
+                )
+                for i in range(n)
+            }
+            ds = PDData(papers, name=f"kc_linear_{pub}", mode="inference", cluster_seeds={"0": {"1": "require"}})
+            clusterer = Clusterer(FeaturizationInfo(), None, n_jobs=1)
+
+            orig = ds.has_post_cluster_conflict
+            calls = 0
+
+            def counting(*args, **kwargs):
+                nonlocal calls
+                calls += 1
+                return orig(*args, **kwargs)
+
+            t0 = time.perf_counter()
+            with patch.object(ds, "has_post_cluster_conflict", side_effect=counting):
+                out = clusterer.predict_incremental(list(ds.papers), ds)
+            dt = time.perf_counter() - t0
+            assert len(out) == 1 and len(out["0"]) == n
+            assert calls == 0, f"expected 0 scalar conflict calls (pub={pub}), got {calls}"
+            assert dt < 1.0, f"key_cover incremental screening (pub={pub}) took {dt:.2f}s"
+
+    def test_predict_singleton_blocks_avoid_global_disallow_scans(self):
+        # Astra round-31 #3: one unrelated require seed must not cause per-block scans of
+        # dataset.cluster_seeds_disallow across singleton blocks (O(B^2) visits before fix).
+        class CountingSet(set):
+            visits = 0
+
+            def __iter__(self):
+                for pair in super().__iter__():
+                    self.visits += 1
+                    yield pair
+
+        n = 1000
+        papers = {str(i): _paper(block=str(i)) for i in range(n)}
+        seeds = {str(i): {str(i + 1): "disallow"} for i in range(2, n, 2)}
+        seeds["0"] = {"1": "require"}
+        ds = PDData(papers, name="singleton_disallow", mode="inference", cluster_seeds=seeds)
+        ds.cluster_seeds_disallow = CountingSet(ds.cluster_seeds_disallow)
+        clusterer = Clusterer(FeaturizationInfo(), None, n_jobs=1)
+        blocks = {str(i): [str(i)] for i in range(2, n)}
+        out, _ = clusterer.predict(blocks, ds, dists={})
+        assert len(out) == n - 2
+        assert ds.cluster_seeds_disallow.visits == 0
+
+    def test_subset_for_seeds_handles_in_place_same_size_seed_replacement(self):
+        # Astra round-31 #4: mutating cluster_seeds_require in place without changing length
+        # must not raise KeyError from a stale order cache in subset_for_seeds.
+        papers = {str(i): _paper() for i in range(11)}
+        ds = PDData(
+            papers,
+            name="mutable_seeds",
+            mode="inference",
+            cluster_seeds={str(i): {str(i + 1): "require"} for i in range(0, 10, 2)},
+        )
+        assert ds.subset_for_seeds(["0", "1"]).cluster_seeds_require == {"0": 0, "1": 0}
+        ds.cluster_seeds_require["10"] = ds.cluster_seeds_require.pop("0")
+        assert ds.subset_for_seeds(["10", "1"]).cluster_seeds_require == {"1": 0, "10": 0}

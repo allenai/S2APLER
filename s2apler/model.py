@@ -653,13 +653,150 @@ class _PubReprintSummary:
         return abs(self.min_year - other.max_year) < 3 and abs(self.max_year - other.min_year) < 3
 
 
+_KEY_COVER_MAX_MULTI = 512
+_KEY_COVER_MAX_SEEN = 1024
+
+
+class _KeyCoverIndex:
+    """Exact bitset index answering whether an incoming key set intersects every indexed paper's keys."""
+
+    __slots__ = ("count", "all_mask", "single_pos", "multi_mask", "seen_sets")
+
+    def __init__(self) -> None:
+        self.count: int = 0
+        self.all_mask: int = 0
+        self.single_pos: Dict[Tuple[str, str], int] = {}
+        self.multi_mask: Dict[Tuple[str, str], int] = {}
+        self.seen_sets: Optional[Set[FrozenSet[Tuple[str, str]]]] = set()
+
+    @classmethod
+    def from_single(cls, ks: FrozenSet[Tuple[str, str]]) -> "_KeyCoverIndex":
+        kc = cls()
+        kc.count = 1
+        kc.all_mask = 1
+        kc.single_pos = {k: 0 for k in ks}
+        kc.seen_sets = {ks}
+        return kc
+
+    @classmethod
+    def from_pair(cls, ks1: FrozenSet[Tuple[str, str]], ks2: FrozenSet[Tuple[str, str]]) -> Optional["_KeyCoverIndex"]:
+        kc = cls.from_single(ks1)
+        return kc if kc.add_keys(ks2) else None
+
+    def copy(self) -> "_KeyCoverIndex":
+        kc = _KeyCoverIndex()
+        kc.count = self.count
+        kc.all_mask = self.all_mask
+        kc.single_pos = dict(self.single_pos)
+        kc.multi_mask = dict(self.multi_mask)
+        kc.seen_sets = set(self.seen_sets) if self.seen_sets is not None else None
+        return kc
+
+    def add_keys(self, ks: FrozenSet[Tuple[str, str]]) -> bool:
+        if not ks:
+            return False
+        if self.seen_sets is not None:
+            if ks in self.seen_sets:
+                return True
+            if len(self.seen_sets) < _KEY_COVER_MAX_SEEN:
+                self.seen_sets.add(ks)
+            else:
+                self.seen_sets = None
+        idx = self.count
+        self.count += 1
+        self.all_mask = (self.all_mask << 1) | 1
+        bit: Optional[int] = None
+        mm = self.multi_mask
+        sp = self.single_pos
+        for k in ks:
+            if k in mm:
+                if bit is None:
+                    bit = 1 << idx
+                mm[k] |= bit
+            elif k in sp:
+                if bit is None:
+                    bit = 1 << idx
+                prev = sp.pop(k)
+                mm[k] = (1 << prev) | bit
+                if len(mm) > _KEY_COVER_MAX_MULTI:
+                    return False
+            else:
+                sp[k] = idx
+        return True
+
+    def merge_from(self, other: "_KeyCoverIndex") -> bool:
+        if other.seen_sets is not None:
+            for ks in other.seen_sets:
+                if not self.add_keys(ks):
+                    return False
+            return True
+        shift = self.count
+        self.count += other.count
+        self.all_mask |= other.all_mask << shift
+        self.seen_sets = None
+        mm = self.multi_mask
+        sp = self.single_pos
+        for k, omask in other.multi_mask.items():
+            shifted = omask << shift
+            if k in mm:
+                mm[k] |= shifted
+            elif k in sp:
+                prev = sp.pop(k)
+                mm[k] = (1 << prev) | shifted
+                if len(mm) > _KEY_COVER_MAX_MULTI:
+                    return False
+            else:
+                mm[k] = shifted
+                if len(mm) > _KEY_COVER_MAX_MULTI:
+                    return False
+        for k, oidx in other.single_pos.items():
+            nidx = oidx + shift
+            if k in mm:
+                mm[k] |= 1 << nidx
+            elif k in sp:
+                prev = sp.pop(k)
+                mm[k] = (1 << prev) | (1 << nidx)
+                if len(mm) > _KEY_COVER_MAX_MULTI:
+                    return False
+            else:
+                sp[k] = nidx
+        return True
+
+    def covers(self, ks: FrozenSet[Tuple[str, str]]) -> bool:
+        if not ks:
+            return False
+        covered = 0
+        all_mask = self.all_mask
+        mm = self.multi_mask
+        sp = self.single_pos
+        for k in ks:
+            m = mm.get(k)
+            if m is not None:
+                covered |= m
+                if covered == all_mask:
+                    return True
+            else:
+                idx = sp.get(k)
+                if idx is not None:
+                    covered |= 1 << idx
+                    if covered == all_mask:
+                        return True
+        return covered == all_mask
+
+
 class _BucketEvidence:
-    """Intersection of exact work-evidence keys and long-abstract word summary for one bucket."""
+    """Exact work-evidence keys (intersection + lazy bitset cover) and long-abstract word summary for one bucket."""
 
-    __slots__ = ("keys", "abs_summary")
+    __slots__ = ("keys", "key_cover", "abs_summary")
 
-    def __init__(self, keys: Optional[FrozenSet[Tuple[str, str]]], abs_summary: Optional[_AbsWordsSummary]) -> None:
+    def __init__(
+        self,
+        keys: Optional[FrozenSet[Tuple[str, str]]],
+        abs_summary: Optional[_AbsWordsSummary],
+        key_cover: Optional[_KeyCoverIndex] = None,
+    ) -> None:
         self.keys = keys
+        self.key_cover = key_cover
         self.abs_summary = abs_summary
 
     @classmethod
@@ -674,59 +811,73 @@ class _BucketEvidence:
         a = _AbsWordsSummary(self.abs_summary.common_words) if self.abs_summary is not None else None
         if a is not None and self.abs_summary is not None:
             a.max_len = self.abs_summary.max_len
-        return _BucketEvidence(self.keys, a)
+        kc = self.key_cover.copy() if self.key_cover is not None else None
+        return _BucketEvidence(self.keys, a, kc)
 
     def add_paper(self, ev_keys: FrozenSet[Tuple[str, str]], abs_words: Optional[FrozenSet[str]]) -> bool:
-        if self.keys is not None:
-            if not self.keys.issubset(ev_keys):
-                self.keys = self.keys & ev_keys
-            if not self.keys:
+        if self.keys is not None or self.key_cover is not None:
+            if not ev_keys:
                 self.keys = None
+                self.key_cover = None
+            elif self.key_cover is None:
+                assert self.keys is not None
+                if not self.keys.issubset(ev_keys):
+                    self.key_cover = _KeyCoverIndex.from_pair(self.keys, ev_keys)
+                    self.keys = (self.keys & ev_keys) or None
+            else:
+                if not self.key_cover.add_keys(ev_keys):
+                    self.key_cover = None
+                if self.keys is not None and not self.keys.issubset(ev_keys):
+                    self.keys = (self.keys & ev_keys) or None
         if self.abs_summary is not None and not self.abs_summary.add_words(abs_words):
             self.abs_summary = None
-        return self.keys is not None or self.abs_summary is not None
+        return self.keys is not None or self.key_cover is not None or self.abs_summary is not None
 
     def merge_from(self, other: Optional["_BucketEvidence"]) -> bool:
         if other is None:
             self.keys = None
+            self.key_cover = None
             self.abs_summary = None
             return False
-        if self.keys is not None:
-            if other.keys is not None:
-                if not self.keys.issubset(other.keys):
-                    self.keys = self.keys & other.keys
-                if not self.keys:
-                    self.keys = None
-            else:
+        if self.keys is not None or self.key_cover is not None:
+            if other.keys is None and other.key_cover is None:
                 self.keys = None
+                self.key_cover = None
+            elif self.key_cover is None and other.key_cover is None:
+                assert self.keys is not None and other.keys is not None
+                if self.keys.issubset(other.keys):
+                    pass
+                elif other.keys.issubset(self.keys):
+                    self.keys = other.keys
+                else:
+                    self.key_cover = _KeyCoverIndex.from_pair(self.keys, other.keys)
+                    self.keys = (self.keys & other.keys) or None
+            else:
+                if self.key_cover is None:
+                    assert self.keys is not None
+                    self.key_cover = _KeyCoverIndex.from_single(self.keys)
+                if other.key_cover is None:
+                    assert other.keys is not None
+                    if not self.key_cover.add_keys(other.keys):
+                        self.key_cover = None
+                else:
+                    if not self.key_cover.merge_from(other.key_cover):
+                        self.key_cover = None
+                if self.keys is not None:
+                    if other.keys is not None:
+                        if not self.keys.issubset(other.keys):
+                            self.keys = (self.keys & other.keys) or None
+                    else:
+                        self.keys = None
         if self.abs_summary is not None:
             if other.abs_summary is None or not self.abs_summary.merge_from(other.abs_summary):
                 self.abs_summary = None
-        return self.keys is not None or self.abs_summary is not None
-
-    def add_paper_if_compatible(self, ev_keys: FrozenSet[Tuple[str, str]], abs_words: Optional[FrozenSet[str]]) -> bool:
-        if self.keys is not None and not self.keys.isdisjoint(ev_keys):
-            if not self.keys.issubset(ev_keys):
-                self.keys = self.keys & ev_keys
-            if self.abs_summary is not None and not self.abs_summary.add_words(abs_words):
-                self.abs_summary = None
-            return True
-        if self.abs_summary is not None and abs_words is not None and self.abs_summary.matches_words(abs_words):
-            new_common = (
-                self.abs_summary.common_words
-                if self.abs_summary.common_words.issubset(abs_words)
-                else (self.abs_summary.common_words & abs_words)
-            )
-            if len(new_common) >= 25:
-                self.keys = None
-                self.abs_summary.common_words = new_common
-                if len(abs_words) > self.abs_summary.max_len:
-                    self.abs_summary.max_len = len(abs_words)
-                return True
-        return False
+        return self.keys is not None or self.key_cover is not None or self.abs_summary is not None
 
     def exempts_paper(self, ev_keys: FrozenSet[Tuple[str, str]], abs_words: Optional[FrozenSet[str]]) -> bool:
         if self.keys is not None and not self.keys.isdisjoint(ev_keys):
+            return True
+        if self.key_cover is not None and self.key_cover.covers(ev_keys):
             return True
         if self.abs_summary is not None and self.abs_summary.matches_words(abs_words):
             return True
@@ -737,6 +888,26 @@ class _BucketEvidence:
             return False
         if self.keys is not None and other.keys is not None and not self.keys.isdisjoint(other.keys):
             return True
+        if self.key_cover is not None:
+            if other.keys is not None and self.key_cover.covers(other.keys):
+                return True
+            if (
+                other.key_cover is not None
+                and other.key_cover.seen_sets is not None
+                and len(other.key_cover.seen_sets) <= 16
+                and all(self.key_cover.covers(ks) for ks in other.key_cover.seen_sets)
+            ):
+                return True
+        if other.key_cover is not None:
+            if self.keys is not None and other.key_cover.covers(self.keys):
+                return True
+            if (
+                self.key_cover is not None
+                and self.key_cover.seen_sets is not None
+                and len(self.key_cover.seen_sets) <= 16
+                and all(other.key_cover.covers(ks) for ks in self.key_cover.seen_sets)
+            ):
+                return True
         if (
             self.abs_summary is not None
             and other.abs_summary is not None
@@ -788,7 +959,7 @@ class _PubExemptGroup:
     def _ev_would_survive(self, ev_keys: FrozenSet[Tuple[str, str]], abs_words: Optional[FrozenSet[str]]) -> bool:
         if self.ev is None:
             return False
-        if self.ev.keys is not None and not self.ev.keys.isdisjoint(ev_keys):
+        if (self.ev.keys is not None or self.ev.key_cover is not None) and bool(ev_keys):
             return True
         if self.ev.abs_summary is not None and abs_words is not None and self.ev.abs_summary.matches_words(abs_words):
             return True
@@ -797,7 +968,9 @@ class _PubExemptGroup:
     def _ev_bucket_would_survive(self, other_ev: Optional[_BucketEvidence]) -> bool:
         if self.ev is None or other_ev is None:
             return False
-        if self.ev.keys is not None and other_ev.keys is not None and not self.ev.keys.isdisjoint(other_ev.keys):
+        if (self.ev.keys is not None or self.ev.key_cover is not None) and (
+            other_ev.keys is not None or other_ev.key_cover is not None
+        ):
             return True
         if (
             self.ev.abs_summary is not None
@@ -833,9 +1006,8 @@ class _PubExemptGroup:
             return self.only_sid is not None and self.only_sid == sid
         if p_has_ev:
             assert self.ev is not None
-            if (self.ev.keys is None) != (not ev_keys):
-                return False
-            if self.ev.keys is not None and self.ev.keys != ev_keys:
+            self_has_keys = self.ev.keys is not None or self.ev.key_cover is not None
+            if self_has_keys != bool(ev_keys):
                 return False
             if (self.ev.abs_summary is None) != (abs_words is None):
                 return False
@@ -847,13 +1019,17 @@ class _PubExemptGroup:
                 return False
         if p_has_rep and not self._rep_would_survive(paper):
             return False
+        if p_has_ev:
+            assert self.ev is not None
+            if not self.ev.add_paper(ev_keys, abs_words):
+                self.ev = None
         if p_has_rep:
             assert self.reprint is not None
             if not self.reprint.add_paper(paper):
                 self.reprint = None
         if self.only_sid != sid:
             self.only_sid = None
-        return True
+        return self.ev is not None or self.reprint is not None or self.only_sid is not None
 
     def paper_compat_score(
         self,
@@ -918,7 +1094,9 @@ class _PubExemptGroup:
             return self.only_sid is not None and self.only_sid == other.only_sid
         if has_ev:
             assert self.ev is not None and other.ev is not None
-            if self.ev.keys != other.ev.keys:
+            self_has_keys = self.ev.keys is not None or self.ev.key_cover is not None
+            oth_has_keys = other.ev.keys is not None or other.ev.key_cover is not None
+            if self_has_keys != oth_has_keys:
                 return False
             if (self.ev.abs_summary is None) != (other.ev.abs_summary is None):
                 return False
@@ -942,7 +1120,7 @@ class _PubExemptGroup:
                 self.reprint = None
         if self.only_sid != other.only_sid:
             self.only_sid = None
-        return True
+        return self.ev is not None or self.reprint is not None or self.only_sid is not None
 
     def group_compat_score(self, other: "_PubExemptGroup") -> Optional[Tuple[int, int, int, int]]:
         ev_ok = self._ev_bucket_would_survive(other.ev)
@@ -1806,6 +1984,7 @@ def _build_must_link_context(
     ignore_cluster_seeds: bool = False,
     use_cluster_seeds: bool = True,
     check_null_title_conflicts: bool = True,
+    disallow_partners: Optional[Dict[str, Set[str]]] = None,
 ) -> Optional[_MustLinkContext]:
     """Build compact O(|block| + |direct_cannot|) must-link context for one block."""
     has_req = use_cluster_seeds and (not ignore_cluster_seeds) and bool(dataset.cluster_seeds_require)
@@ -1813,8 +1992,12 @@ def _build_must_link_context(
     has_ps = bool(partial_supervision)
     if not (has_req or has_ps):
         return None
+    if len(titled_paper_ids) + len(null_title_paper_ids) < 2:
+        return None
 
     block_paper_ids = titled_paper_ids + null_title_paper_ids
+    if not has_ps and not any(pid in dataset.cluster_seeds_require for pid in block_paper_ids):
+        return None
     block_set = set(block_paper_ids)
     titled_set = set(titled_paper_ids)
     ps_allows: Set[Tuple[str, str]] = set()
@@ -1828,12 +2011,17 @@ def _build_must_link_context(
                 else:
                     ps_allows.add(key)
     if has_dis:
-        for pa, pb in dataset.cluster_seeds_disallow:
-            if pa in block_set and pb in block_set and pa != pb:
-                key = (pa, pb) if pa < pb else (pb, pa)
-                # Explicit partial supervision overrides cluster_seeds_disallow, matching make_distance_matrices.
-                if key not in ps_allows:
-                    direct_cannot.add(key)
+        partners = disallow_partners if disallow_partners is not None else dataset._disallow_partners()
+        for pa in block_set:
+            others = partners.get(pa)
+            if not others:
+                continue
+            for pb in others:
+                if pb in block_set and pa < pb:
+                    key = (pa, pb)
+                    # Explicit partial supervision overrides cluster_seeds_disallow, matching make_distance_matrices.
+                    if key not in ps_allows:
+                        direct_cannot.add(key)
 
     ml_parent: Dict[str, str] = {}
     root_req_seed: Dict[str, int] = {}
@@ -1995,6 +2183,7 @@ def _join_clusters_by_ids(
     *,
     use_cluster_seeds: bool = True,
     join_ids: bool = True,
+    disallow_partners: Optional[Dict[str, Set[str]]] = None,
 ) -> List[int]:
     """Joins clusters whose papers share an identifier.
 
@@ -2045,8 +2234,10 @@ def _join_clusters_by_ids(
                 else:
                     ps_allows.add((pid_a, pid_b) if pid_a < pid_b else (pid_b, pid_a))
     if use_cluster_seeds and dataset.cluster_seeds_disallow:
-        for paper_id, others in dataset._disallow_partners().items():
-            if paper_id not in label_of:
+        dis_map = disallow_partners if disallow_partners is not None else dataset._disallow_partners()
+        for paper_id in label_of:
+            others = dis_map.get(paper_id)
+            if not others:
                 continue
             inside = [
                 other
@@ -3694,6 +3885,7 @@ def _cluster_hard_cannot_mask(
     dont_merge_cluster_seeds: bool = True,
     use_cluster_seeds: bool = True,
     must_link_ctx: Optional[_MustLinkContext] = None,
+    disallow_partners: Optional[Dict[str, Set[str]]] = None,
 ) -> Optional[np.ndarray]:
     """Detect hard cannot-link violations inside one cluster (e.g. when average linkage dilutes LARGE_DISTANCE)."""
     m = len(member_pids)
@@ -3740,7 +3932,7 @@ def _cluster_hard_cannot_mask(
                 hard_mask[start : start + len(left)] = (sl >= 0) & (sr >= 0) & (sl != sr)
 
     if use_cluster_seeds and dataset.cluster_seeds_disallow:
-        disallow = dataset._disallow_partners()
+        disallow = disallow_partners if disallow_partners is not None else dataset._disallow_partners()
         p2l = _get_pid_to_local()
         for local_idx, pid in enumerate(member_pids):
             others = disallow.get(pid)
@@ -3809,6 +4001,7 @@ def _refine_conflicting_clusters(
     *,
     check_post_cluster_conflicts: bool = True,
     use_cluster_seeds: bool = True,
+    disallow_partners: Optional[Dict[str, Set[str]]] = None,
 ) -> List[int]:
     """Split only clusters that contain a high-confidence conflict, without merging across clusters.
 
@@ -3851,7 +4044,11 @@ def _refine_conflicting_clusters(
     refined: Optional[List[int]] = None
     next_label = max(labels, default=-1) + 1
     require_seeds = {} if (ignore_cluster_seeds or not use_cluster_seeds) else dataset.cluster_seeds_require
-    disallow = dataset._disallow_partners() if (use_cluster_seeds and dataset.cluster_seeds_disallow) else {}
+    disallow = (
+        (disallow_partners if disallow_partners is not None else dataset._disallow_partners())
+        if (use_cluster_seeds and dataset.cluster_seeds_disallow)
+        else {}
+    )
 
     for label, positions in by_label.items():
         m = len(positions)
@@ -3880,6 +4077,7 @@ def _refine_conflicting_clusters(
             dont_merge_cluster_seeds=dont_merge_cluster_seeds,
             use_cluster_seeds=use_cluster_seeds,
             must_link_ctx=must_link_ctx,
+            disallow_partners=disallow,
         )
         if hard_mask is not None:
             if conflict_mask is None:
@@ -4482,6 +4680,15 @@ class Clusterer:
             pending_count = 0
 
         supervision = _supervision_by_block(block_dict, partial_supervision)
+        disallow_partners = (
+            dataset._disallow_partners()
+            if (
+                self.use_default_constraints_as_supervision
+                and type(dataset) is PDData
+                and dataset.cluster_seeds_disallow
+            )
+            else None
+        )
         distance_matrices = {}
         for block_key, papers in tqdm(block_dict.items(), desc="Making distance matrices", disable=disable_tqdm):
             n = len(papers)
@@ -4493,7 +4700,7 @@ class Clusterer:
                 continue
             constraints = None
             if self.use_default_constraints_as_supervision and type(dataset) is PDData:
-                constraints = _BlockConstraints(dataset, papers)
+                constraints = _BlockConstraints(dataset, papers, disallow_partners=disallow_partners)
                 if block_key not in supervision and constraints.all_required(self.dont_merge_cluster_seeds):
                     continue
             block_positions = np.array([position[paper_id] for paper_id in papers], dtype=np.uint32)
@@ -4771,6 +4978,14 @@ class Clusterer:
         block_supervision = _partition_block_supervision(
             all_block_keys, block_dict, block_dict_null_titles, partial_supervision
         )
+        has_multi_block = any(
+            len(block_dict.get(bk, ())) + len(block_dict_null_titles.get(bk, ())) >= 2 for bk in all_block_keys
+        )
+        disallow_partners = (
+            dataset._disallow_partners()
+            if (has_multi_block and self.use_default_constraints_as_supervision and dataset.cluster_seeds_disallow)
+            else {}
+        )
         for block_key in all_block_keys:
             titled_paper_ids = block_dict.get(block_key, [])
             null_title_paper_ids = block_dict_null_titles.get(block_key, [])
@@ -4787,6 +5002,7 @@ class Clusterer:
                 ignore_cluster_seeds=effective_ignore_seeds,
                 use_cluster_seeds=self.use_default_constraints_as_supervision,
                 check_null_title_conflicts=self.use_default_constraints_as_supervision,
+                disallow_partners=disallow_partners,
             )
             has_ps_cannot = any(v >= LARGE_DISTANCE for v in block_ps.values())
             has_ps_zero = any(v == 0 for v in block_ps.values())
@@ -4904,6 +5120,7 @@ class Clusterer:
                         must_link_ctx=must_link_ctx,
                         check_post_cluster_conflicts=self.use_default_constraints_as_supervision,
                         use_cluster_seeds=self.use_default_constraints_as_supervision,
+                        disallow_partners=disallow_partners,
                     )
             else:
                 labels = [0] * len(titled_paper_ids)
@@ -4921,6 +5138,7 @@ class Clusterer:
                     use_cluster_seeds=self.use_default_constraints_as_supervision,
                     partial_supervision=block_ps,
                     must_link_ctx=must_link_ctx,
+                    disallow_partners=disallow_partners,
                 )
                 if joined_titled != labels and (self.use_default_constraints_as_supervision or has_ps_cannot):
                     refined_titled = _refine_conflicting_clusters(
@@ -4935,6 +5153,7 @@ class Clusterer:
                         must_link_ctx=must_link_ctx,
                         check_post_cluster_conflicts=self.use_default_constraints_as_supervision,
                         use_cluster_seeds=self.use_default_constraints_as_supervision,
+                        disallow_partners=disallow_partners,
                     )
                     if refined_titled != joined_titled:
                         labels = _join_clusters_by_ids(
@@ -4949,6 +5168,7 @@ class Clusterer:
                             use_cluster_seeds=self.use_default_constraints_as_supervision,
                             partial_supervision=block_ps,
                             must_link_ctx=must_link_ctx,
+                            disallow_partners=disallow_partners,
                         )
                     else:
                         labels = joined_titled
@@ -4973,6 +5193,7 @@ class Clusterer:
                     use_cluster_seeds=self.use_default_constraints_as_supervision,
                     partial_supervision=block_ps,
                     must_link_ctx=must_link_ctx,
+                    disallow_partners=disallow_partners,
                 )
 
             block_clusters: Dict[int, List[str]] = defaultdict(list)
