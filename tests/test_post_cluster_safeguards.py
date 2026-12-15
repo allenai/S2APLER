@@ -3018,3 +3018,98 @@ class TestReviewRegressionFixes:
             else:
                 assert ds.get_constraint("a", "b") is not None
                 assert {frozenset(v) for v in out.values()} == {frozenset({"a"}), frozenset({"b"})}
+
+    def test_uint8_precomputed_distances_with_partial_supervision_do_not_overflow(self):
+        # Astra round-25 #1: small-integer precomputed distance arrays (e.g. uint8) must not
+        # raise OverflowError when must_link_ctx is non-empty (with or without cannot-links).
+        from s2apler.consts import LARGE_DISTANCE
+
+        clusterer = Clusterer(FeaturizationInfo(), _ConstantClassifier(0.1), n_jobs=1)
+        clusterer.set_params({"eps": 0.5})
+        ds1 = PDData({k: _paper(title=f"Title {k}") for k in ("a", "b", "c")}, name="uint8_no_cannot", mode="inference")
+        out1, _ = clusterer.predict(
+            {"b": ["a", "b", "c"]},
+            ds1,
+            dists={"b": np.array([0, 1, 1], dtype=np.uint8)},
+            partial_supervision={("a", "b"): 0},
+        )
+        assert {frozenset(v) for v in out1.values()} == {frozenset({"a", "b"}), frozenset({"c"})}
+
+        ds2 = PDData({k: _paper(title=f"Title {k}") for k in ("a", "b", "c")}, name="uint8_cannot", mode="inference")
+        out2, _ = clusterer.predict(
+            {"b": ["a", "b", "c"]},
+            ds2,
+            dists={"b": np.array([0, 0, 0], dtype=np.uint8)},
+            partial_supervision={("a", "b"): 0, ("b", "c"): LARGE_DISTANCE},
+        )
+        assert {frozenset(v) for v in out2.values()} == {frozenset({"a", "b"}), frozenset({"c"})}
+
+    def test_incremental_pmid_screening_stays_linear_with_different_surname_midpoint_year(self):
+        # Astra round-25 #2: top-2 surname-keyed year extrema in _IdCorroborationMeta ensure a
+        # Jones (2002) seed with Smith (2000/2004) distinct PMIDs stays O(N) (~5.5s at n=2,000 before fix).
+        import time
+
+        n = 2000
+        title = "Six Word Title About Complex Systems"
+        papers = {"0": _paper(title=title, authors=[("B", "Jones")], year=2002, pmid="pm_0")}
+        for i in range(1, n):
+            papers[str(i)] = _paper(
+                title=title,
+                authors=[("A", "Smith")],
+                year=2000 if (i % 2 == 0) else 2004,
+                pmid=f"pm_{i}",
+            )
+        ds = PDData(papers, name="inc_pmid_jones_midpoint", mode="inference", cluster_seeds={"0": {"1": "require"}})
+        clusterer = Clusterer(FeaturizationInfo(), _ConstantClassifier(0.1), n_jobs=1)
+        clusterer.set_params({"eps": 0.5})
+        t0 = time.perf_counter()
+        out = clusterer.predict_incremental(list(ds.papers), ds)
+        dt = time.perf_counter() - t0
+        assert len(out) == 1 and len(next(iter(out.values()))) == n
+        assert dt < 1.0, f"incremental PMID Jones-midpoint screening took {dt:.2f}s"
+
+        papers_split = {
+            "0": _paper(title=title, authors=[("B", "Jones")], year=2002, pmid="pm_0"),
+            "1": _paper(title=title, authors=[("A", "Smith")], year=2000, pmid="pm_1"),
+            "2": _paper(title=title, authors=[("A", "Smith")], year=2005, pmid="pm_2"),
+        }
+        ds_s = PDData(papers_split, name="inc_pmid_jones_gap3", mode="inference", cluster_seeds={"0": {"1": "require"}})
+        out_s = clusterer.predict_incremental(["0", "1", "2"], ds_s)
+        assert {frozenset(v) for v in out_s.values()} == {frozenset({"0", "1"}), frozenset({"2"})}
+
+    def test_augmented_conflict_projection_deduplicates_multi_titled_component_pairs_across_chunks(self):
+        # Astra round-25 #3: _project_hits must deduplicate multi-titled component pairs across chunks
+        # so two k-titled + k-null require components project O(k^2) offsets once instead of O(k^4).
+        from unittest.mock import patch
+        import s2apler.model as m
+
+        k = 300
+        papers = {}
+        seeds: dict[str, dict[str, str]] = {"t0_0000": {}, "t1_0000": {}}
+        for comp in (0, 1):
+            for i in range(k):
+                tid = f"t{comp}_{i:04d}"
+                nid = f"n{comp}_{i:04d}"
+                papers[tid] = _paper(title="Common Title", source="Springer", source_id=f"ts_{comp}_{i}")
+                papers[nid] = _paper(title=None, source="Springer", source_id=f"ns_{comp}_{i}")
+                if i > 0:
+                    seeds[f"t{comp}_0000"][tid] = "require"
+                seeds[f"t{comp}_0000"][nid] = "require"
+        ds = PDData(papers, name="aug_proj_dedup", mode="inference", cluster_seeds=seeds)
+        clusterer = Clusterer(FeaturizationInfo(), _ConstantClassifier(0.1), n_jobs=1, dont_merge_cluster_seeds=False)
+        clusterer.set_params({"eps": 0.5})
+        dists = np.zeros((2 * k) * (2 * k - 1) // 2, dtype=np.float16)
+
+        orig_cross = m._cross_condensed_offset_chunks
+        projected = 0
+
+        def counting_cross(*args, **kwargs):
+            nonlocal projected
+            for chunk in orig_cross(*args, **kwargs):
+                projected += len(chunk)
+                yield chunk
+
+        with patch.object(m, "_cross_condensed_offset_chunks", side_effect=counting_cross):
+            out, _ = clusterer.predict({"b": sorted(papers)}, ds, dists={"b": dists})
+        assert len(out) >= 2
+        assert projected == k * k, f"expected {k * k} projected offsets (once), got {projected}"

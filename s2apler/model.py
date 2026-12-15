@@ -292,13 +292,18 @@ class _BoilerplateBucket:
 
 
 class _IdCorroborationMeta:
-    """O(1) corroboration summary for distinct DOI or PMID groups."""
+    """Exact O(1) corroboration summary for distinct DOI or PMID groups."""
 
     __slots__ = (
-        "surnames",
         "short_surnames",
-        "surname_min_year",
-        "surname_max_year",
+        "sur_min1_y",
+        "sur_min1_s",
+        "sur_min2_y",
+        "sur_min2_s",
+        "sur_max1_y",
+        "sur_max1_s",
+        "sur_max2_y",
+        "sur_max2_s",
         "short_min_year",
         "short_max_year",
         "short_nosur_min_year",
@@ -306,10 +311,15 @@ class _IdCorroborationMeta:
     )
 
     def __init__(self) -> None:
-        self.surnames: Set[str] = set()
         self.short_surnames: Set[str] = set()
-        self.surname_min_year: int = 0
-        self.surname_max_year: int = 0
+        self.sur_min1_y: int = 0
+        self.sur_min1_s: str = ""
+        self.sur_min2_y: int = 0
+        self.sur_min2_s: str = ""
+        self.sur_max1_y: int = 0
+        self.sur_max1_s: str = ""
+        self.sur_max2_y: int = 0
+        self.sur_max2_s: str = ""
         self.short_min_year: int = 0
         self.short_max_year: int = 0
         self.short_nosur_min_year: int = 0
@@ -329,17 +339,47 @@ class _IdCorroborationMeta:
             return min_b, max_b
         return (min_b if min_b < min_a else min_a), (max_b if max_b > max_a else max_a)
 
+    @staticmethod
+    def _update_top2_min(
+        m1_y: int, m1_s: str, m2_y: int, m2_s: str, year: int, surname: str
+    ) -> Tuple[int, str, int, str]:
+        if m1_y == 0:
+            return year, surname, 0, ""
+        if surname == m1_s:
+            return (year if year < m1_y else m1_y), m1_s, m2_y, m2_s
+        if year < m1_y:
+            return year, surname, m1_y, m1_s
+        if m2_y == 0 or year < m2_y:
+            return m1_y, m1_s, year, surname
+        return m1_y, m1_s, m2_y, m2_s
+
+    @staticmethod
+    def _update_top2_max(
+        m1_y: int, m1_s: str, m2_y: int, m2_s: str, year: int, surname: str
+    ) -> Tuple[int, str, int, str]:
+        if m1_y == 0:
+            return year, surname, 0, ""
+        if surname == m1_s:
+            return (year if year > m1_y else m1_y), m1_s, m2_y, m2_s
+        if year > m1_y:
+            return year, surname, m1_y, m1_s
+        if m2_y == 0 or year > m2_y:
+            return m1_y, m1_s, year, surname
+        return m1_y, m1_s, m2_y, m2_s
+
     def add(self, paper: Paper) -> None:
         surname = _surname(paper)
         year = _year(paper)
         short_p = _short_title(paper)
         if surname:
-            self.surnames.add(surname)
             if short_p:
                 self.short_surnames.add(surname)
             if year > 0:
-                self.surname_min_year, self.surname_max_year = self._update_range(
-                    self.surname_min_year, self.surname_max_year, year
+                self.sur_min1_y, self.sur_min1_s, self.sur_min2_y, self.sur_min2_s = self._update_top2_min(
+                    self.sur_min1_y, self.sur_min1_s, self.sur_min2_y, self.sur_min2_s, year, surname
+                )
+                self.sur_max1_y, self.sur_max1_s, self.sur_max2_y, self.sur_max2_s = self._update_top2_max(
+                    self.sur_max1_y, self.sur_max1_s, self.sur_max2_y, self.sur_max2_s, year, surname
                 )
         if short_p and year > 0:
             self.short_min_year, self.short_max_year = self._update_range(
@@ -351,11 +391,23 @@ class _IdCorroborationMeta:
                 )
 
     def merge_from(self, other: "_IdCorroborationMeta") -> None:
-        self.surnames |= other.surnames
         self.short_surnames |= other.short_surnames
-        self.surname_min_year, self.surname_max_year = self._merge_range(
-            self.surname_min_year, self.surname_max_year, other.surname_min_year, other.surname_max_year
-        )
+        if other.sur_min1_y > 0:
+            self.sur_min1_y, self.sur_min1_s, self.sur_min2_y, self.sur_min2_s = self._update_top2_min(
+                self.sur_min1_y, self.sur_min1_s, self.sur_min2_y, self.sur_min2_s, other.sur_min1_y, other.sur_min1_s
+            )
+        if other.sur_min2_y > 0:
+            self.sur_min1_y, self.sur_min1_s, self.sur_min2_y, self.sur_min2_s = self._update_top2_min(
+                self.sur_min1_y, self.sur_min1_s, self.sur_min2_y, self.sur_min2_s, other.sur_min2_y, other.sur_min2_s
+            )
+        if other.sur_max1_y > 0:
+            self.sur_max1_y, self.sur_max1_s, self.sur_max2_y, self.sur_max2_s = self._update_top2_max(
+                self.sur_max1_y, self.sur_max1_s, self.sur_max2_y, self.sur_max2_s, other.sur_max1_y, other.sur_max1_s
+            )
+        if other.sur_max2_y > 0:
+            self.sur_max1_y, self.sur_max1_s, self.sur_max2_y, self.sur_max2_s = self._update_top2_max(
+                self.sur_max1_y, self.sur_max1_s, self.sur_max2_y, self.sur_max2_s, other.sur_max2_y, other.sur_max2_s
+            )
         self.short_min_year, self.short_max_year = self._merge_range(
             self.short_min_year, self.short_max_year, other.short_min_year, other.short_max_year
         )
@@ -369,12 +421,15 @@ class _IdCorroborationMeta:
     def can_corroborate_self(self) -> bool:
         if len(self.short_surnames) >= 2:
             return True
-        if (
-            len(self.surnames) >= 2
-            and self.surname_max_year > 0
-            and (self.surname_max_year - self.surname_min_year) >= 3
-        ):
-            return True
+        if self.sur_max1_y > 0 and self.sur_min1_y > 0:
+            if self.sur_max1_s != self.sur_min1_s:
+                if (self.sur_max1_y - self.sur_min1_y) >= 3:
+                    return True
+            else:
+                if self.sur_min2_y > 0 and (self.sur_max1_y - self.sur_min2_y) >= 3:
+                    return True
+                if self.sur_max2_y > 0 and (self.sur_max2_y - self.sur_min1_y) >= 3:
+                    return True
         if (
             self.short_nosur_max_year > 0
             and self.short_max_year > 0
@@ -394,14 +449,13 @@ class _IdCorroborationMeta:
         if surname:
             if short_p and self.short_surnames and (len(self.short_surnames) > 1 or surname not in self.short_surnames):
                 return True
-            if (
-                year > 0
-                and self.surname_max_year > 0
-                and self.surnames
-                and (len(self.surnames) > 1 or surname not in self.surnames)
-                and max(abs(year - self.surname_min_year), abs(year - self.surname_max_year)) >= 3
-            ):
-                return True
+            if year > 0 and self.sur_max1_y > 0:
+                other_min = self.sur_min1_y if self.sur_min1_s != surname else self.sur_min2_y
+                if other_min > 0 and abs(year - other_min) >= 3:
+                    return True
+                other_max = self.sur_max1_y if self.sur_max1_s != surname else self.sur_max2_y
+                if other_max > 0 and abs(year - other_max) >= 3:
+                    return True
         if short_p and year > 0:
             if not surname:
                 if (
@@ -427,19 +481,21 @@ class _IdCorroborationMeta:
             )
         ):
             return True
-        if (
-            self.surnames
-            and other.surnames
-            and self.surname_max_year > 0
-            and other.surname_max_year > 0
-            and (len(self.surnames) > 1 or len(other.surnames) > 1 or self.surnames != other.surnames)
-            and max(
-                abs(self.surname_max_year - other.surname_min_year),
-                abs(other.surname_max_year - self.surname_min_year),
-            )
-            >= 3
-        ):
-            return True
+        if self.sur_max1_y > 0 and other.sur_max1_y > 0:
+            for ay, asur in (
+                (self.sur_min1_y, self.sur_min1_s),
+                (self.sur_min2_y, self.sur_min2_s),
+                (self.sur_max1_y, self.sur_max1_s),
+                (self.sur_max2_y, self.sur_max2_s),
+            ):
+                if ay == 0:
+                    continue
+                omin = other.sur_min1_y if other.sur_min1_s != asur else other.sur_min2_y
+                if omin > 0 and abs(ay - omin) >= 3:
+                    return True
+                omax = other.sur_max1_y if other.sur_max1_s != asur else other.sur_max2_y
+                if omax > 0 and abs(ay - omax) >= 3:
+                    return True
         if (
             self.short_nosur_max_year > 0
             and other.short_max_year > 0
@@ -3008,6 +3064,8 @@ def _augmented_cluster_conflict_mask(
             count=len(i_arr),
         )
 
+    seen_multi_pairs: Set[Tuple[int, int]] = set()
+
     def _project_hits(i_hits: np.ndarray, j_hits: np.ndarray) -> None:
         nonlocal conflict_mask
         ga = owner_gid[i_hits]
@@ -3046,12 +3104,11 @@ def _augmented_cluster_conflict_mask(
             ib = gid_first_titled[gb[single_mask]]
             conflict_mask[condensed_offsets(np.minimum(ia, ib), np.maximum(ia, ib), m)] = True
         if is_multi.any():
-            seen_pairs: Set[Tuple[int, int]] = set()
             for g1, g2 in zip(ga[is_multi].tolist(), gb[is_multi].tolist()):
                 pair = (g1, g2) if g1 < g2 else (g2, g1)
-                if pair in seen_pairs:
+                if pair in seen_multi_pairs:
                     continue
-                seen_pairs.add(pair)
+                seen_multi_pairs.add(pair)
                 arr1 = np.asarray(gid_to_titled[pair[0]], dtype=np.int64)
                 arr2 = np.asarray(gid_to_titled[pair[1]], dtype=np.int64)
                 for offs in _cross_condensed_offset_chunks(arr1, arr2, m):
@@ -4247,7 +4304,20 @@ class Clusterer:
                 distances = dists[block_key]
                 if must_link_ctx is not None:
                     copied_dists = False
-                    large_val = np.asarray(LARGE_DISTANCE, dtype=distances.dtype)
+                    large_val: Optional[np.ndarray] = None
+
+                    def _ensure_mutable_dists() -> np.ndarray:
+                        nonlocal distances, copied_dists, large_val
+                        if not copied_dists:
+                            if np.issubdtype(distances.dtype, np.floating):
+                                distances = distances.copy()
+                            else:
+                                distances = distances.astype(np.float64, copy=True)
+                            large_val = np.asarray(LARGE_DISTANCE, dtype=distances.dtype)
+                            copied_dists = True
+                        assert large_val is not None
+                        return large_val
+
                     if must_link_ctx.comp_cannot_adj:
                         titled_by_comp: Dict[int, List[int]] = defaultdict(list)
                         for idx, pid in enumerate(titled_paper_ids):
@@ -4266,12 +4336,10 @@ class Clusterer:
                                     idxs_b = titled_by_comp.get(cb)
                                     if not idxs_b:
                                         continue
-                                    if not copied_dists:
-                                        distances = distances.copy()
-                                        copied_dists = True
+                                    lv = _ensure_mutable_dists()
                                     arr_b = np.asarray(idxs_b, dtype=np.int64)
                                     for offs in _cross_condensed_offset_chunks(arr_a, arr_b, n):
-                                        distances[offs] = large_val
+                                        distances[offs] = lv
                     if (
                         self.use_default_constraints_as_supervision
                         and self.dont_merge_cluster_seeds
@@ -4294,13 +4362,11 @@ class Clusterer:
                                 other_idxs = np.flatnonzero(seeded_mask & (eff_seed != seed))
                                 if len(other_idxs) == 0:
                                     continue
-                                if not copied_dists:
-                                    distances = distances.copy()
-                                    copied_dists = True
+                                lv = _ensure_mutable_dists()
                                 arr_a = np.asarray(idxs_a, dtype=np.int64)
                                 arr_b = other_idxs.astype(np.int64, copy=False)
                                 for offs in _cross_condensed_offset_chunks(arr_a, arr_b, n):
-                                    distances[offs] = large_val
+                                    distances[offs] = lv
                 if (
                     type(cluster_model) is FastCluster
                     and cluster_model.linkage == "average"
