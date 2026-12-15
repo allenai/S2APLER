@@ -1217,3 +1217,102 @@ class TestReviewRegressionFixes:
         elapsed = time.perf_counter() - t0
         assert joined[0] != joined[n_half]
         assert elapsed < 2.0, f"blocked PDF bridge on 2x{n_half} took {elapsed:.2f}s"
+
+    def test_pdf_reattachment_preserves_zero_distance_partial_supervision(self):
+        # Astra round-3 #1: a and c are distinct Sage records, b is a Grobid extraction sharing c's
+        # pdf_hash, with explicit partial_supervision pinning (a, b) together and (a, c) apart.
+        # Blocked PDF reattachment must not yank b away from its zero-distance supervised peer a.
+        papers = {
+            "a": _paper(
+                title="Shared Study Title",
+                authors=[("Alice", "Smith")],
+                year=2020,
+                source="Sage",
+                source_id="sage_1",
+            ),
+            "b": _paper(
+                title="Shared Study Title",
+                authors=[("Alice", "Smith")],
+                year=2020,
+                source="Grobid",
+                pdf_hash="pdf_c",
+            ),
+            "c": _paper(
+                title="Shared Study Title",
+                authors=[("Bob", "Jones")],
+                year=2020,
+                source="Sage",
+                source_id="sage_2",
+                pdf_hash="pdf_c",
+            ),
+        }
+        dataset = PDData(papers, name="pdf_reattach_ps", mode="inference")
+        clusterer = Clusterer(
+            FeaturizationInfo(),
+            _ConstantClassifier(0.8),
+            n_jobs=1,
+            use_default_constraints_as_supervision=True,
+        )
+        clusterer.set_params({"eps": 0.5})
+        preds, _ = clusterer.predict(
+            dataset.get_blocks(),
+            dataset,
+            partial_supervision={("a", "b"): 0.0, ("a", "c"): LARGE_DISTANCE},
+        )
+        assert {frozenset(g) for g in preds.values()} == {frozenset({"a", "b"}), frozenset({"c"})}
+
+    def test_pdf_join_of_many_singletons_is_linear_not_cubic(self):
+        # Astra round-3 #2: 1,200 Front Matter singletons sharing one non-container pdf_hash used
+        # to trigger O(N^3) triangle rescans (25.96s); indexed PDF bridge checks stay milliseconds.
+        n = 1200
+        papers = {
+            f"p{i:04d}": _paper(
+                title="Front Matter",
+                authors=[],
+                year=2020,
+                source="Crossref",
+                pdf_hash="one_shared_pdf",
+            )
+            for i in range(n)
+        }
+        dataset = PDData(papers, name="linear_pdf_join", mode="inference")
+        pids = sorted(papers)
+        t0 = time.perf_counter()
+        joined = _join_clusters_by_ids(pids, list(range(n)), dataset, first_null_label=n, join_titled=True)
+        elapsed = time.perf_counter() - t0
+        assert len(set(joined)) == 1
+        assert elapsed < 1.0, f"PDF join of {n} singletons took {elapsed:.2f}s"
+
+    def test_incremental_two_seeds_many_unassigned_is_linear_not_quadratic(self):
+        # Astra round-3 #3: 2,000 Grobid records sharing one pdf_hash with 2 seeds used to scan
+        # growing subcluster lists twice per paper (4.78s); indexed screening stays linear.
+        n = 2000
+        papers = {
+            str(i): _paper(
+                title="Clinical Notes",
+                authors=[],
+                year=2020,
+                source="Grobid",
+                pdf_hash="shared_grobid_pdf",
+            )
+            for i in range(n)
+        }
+        dataset = PDData(
+            papers,
+            name="linear_inc",
+            mode="inference",
+            cluster_seeds={"0": {"1": "require"}},
+        )
+        clusterer = Clusterer(
+            FeaturizationInfo(),
+            _ConstantClassifier(0.05),
+            n_jobs=1,
+            use_default_constraints_as_supervision=True,
+        )
+        clusterer.set_params({"eps": 0.5})
+        t0 = time.perf_counter()
+        out = clusterer.predict_incremental([str(i) for i in range(n)], dataset)
+        elapsed = time.perf_counter() - t0
+        assert len(out) == 1
+        assert len(next(iter(out.values()))) == n
+        assert elapsed < 1.0, f"predict_incremental on {n} records took {elapsed:.2f}s"
