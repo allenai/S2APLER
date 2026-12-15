@@ -206,6 +206,7 @@ class Predictor:
                         key = f"{key}_{suffix}"
                     out[key] = pids
 
+                require_order = {pid: idx for idx, pid in enumerate(dataset.cluster_seeds_require)}
                 disallow_partners = dataset._disallow_partners() if dataset.cluster_seeds_disallow else {}
                 altered_order = (
                     {pid: idx for idx, pid in enumerate(dataset.altered_cluster_papers)}
@@ -222,7 +223,10 @@ class Predictor:
                     # Shallow-slice the already-built dataset so request-wide container PDFs,
                     # poison-DOI filtering, running headers, and file-backed seeds stay intact.
                     group_ds = dataset.subset_for_seeds(
-                        group_pids, disallow_partners=disallow_partners, altered_order=altered_order
+                        group_pids,
+                        require_order=require_order,
+                        disallow_partners=disallow_partners,
+                        altered_order=altered_order,
                     )
                     group_out = self.clusterer.predict_incremental(group_pids, group_ds)
                     for cid, pids in group_out.items():

@@ -831,14 +831,22 @@ class _PubExemptGroup:
             return False
         if not p_has_ev and not p_has_rep:
             return self.only_sid is not None and self.only_sid == sid
-        if p_has_ev and not self._ev_would_survive(ev_keys, abs_words):
-            return False
-        if p_has_rep and not self._rep_would_survive(paper):
-            return False
         if p_has_ev:
             assert self.ev is not None
-            if not self.ev.add_paper(ev_keys, abs_words):
-                self.ev = None
+            if (self.ev.keys is None) != (not ev_keys):
+                return False
+            if self.ev.keys is not None and self.ev.keys != ev_keys:
+                return False
+            if (self.ev.abs_summary is None) != (abs_words is None):
+                return False
+            if (
+                self.ev.abs_summary is not None
+                and abs_words is not None
+                and self.ev.abs_summary.common_words != abs_words
+            ):
+                return False
+        if p_has_rep and not self._rep_would_survive(paper):
+            return False
         if p_has_rep:
             assert self.reprint is not None
             if not self.reprint.add_paper(paper):
@@ -846,6 +854,32 @@ class _PubExemptGroup:
         if self.only_sid != sid:
             self.only_sid = None
         return True
+
+    def paper_compat_score(
+        self,
+        paper: Paper,
+        sid: Optional[str],
+        ev_keys: FrozenSet[Tuple[str, str]],
+        abs_words: Optional[FrozenSet[str]],
+    ) -> Optional[Tuple[int, int, int, int]]:
+        ev_ok = self._ev_would_survive(ev_keys, abs_words)
+        rep_ok = self._rep_would_survive(paper)
+        sid_ok = self.only_sid is not None and self.only_sid == sid
+        if not (ev_ok or rep_ok or sid_ok):
+            return None
+        ev_subset = 0
+        key_overlap = 0
+        if ev_ok and self.ev is not None and self.ev.keys is not None and ev_keys:
+            key_overlap = len(self.ev.keys & ev_keys)
+            if self.ev.keys.issubset(ev_keys):
+                ev_subset = 1
+        preserved = int(ev_ok) + int(rep_ok) + int(sid_ok)
+        lost = (
+            int(self.ev is not None and not ev_ok)
+            + int(self.reprint is not None and not rep_ok)
+            + int(self.only_sid is not None and not sid_ok)
+        )
+        return (ev_subset, key_overlap, preserved, -lost)
 
     def add_paper_if_compatible(
         self,
@@ -882,8 +916,18 @@ class _PubExemptGroup:
             return False
         if not has_ev and not has_rep:
             return self.only_sid is not None and self.only_sid == other.only_sid
-        if has_ev and not self._ev_bucket_would_survive(other.ev):
-            return False
+        if has_ev:
+            assert self.ev is not None and other.ev is not None
+            if self.ev.keys != other.ev.keys:
+                return False
+            if (self.ev.abs_summary is None) != (other.ev.abs_summary is None):
+                return False
+            if (
+                self.ev.abs_summary is not None
+                and other.ev.abs_summary is not None
+                and self.ev.abs_summary.common_words != other.ev.abs_summary.common_words
+            ):
+                return False
         if has_rep:
             assert self.reprint is not None and other.reprint is not None
             if not self.reprint.exempts_summary(other.reprint):
@@ -899,6 +943,32 @@ class _PubExemptGroup:
         if self.only_sid != other.only_sid:
             self.only_sid = None
         return True
+
+    def group_compat_score(self, other: "_PubExemptGroup") -> Optional[Tuple[int, int, int, int]]:
+        ev_ok = self._ev_bucket_would_survive(other.ev)
+        rep_ok = self.reprint is not None and other.reprint is not None and self.reprint.exempts_summary(other.reprint)
+        sid_ok = self.only_sid is not None and self.only_sid == other.only_sid
+        if not (ev_ok or rep_ok or sid_ok):
+            return None
+        ev_subset = 0
+        key_overlap = 0
+        if (
+            ev_ok
+            and self.ev is not None
+            and other.ev is not None
+            and self.ev.keys is not None
+            and other.ev.keys is not None
+        ):
+            key_overlap = len(self.ev.keys & other.ev.keys)
+            if self.ev.keys.issubset(other.ev.keys):
+                ev_subset = 1
+        preserved = int(ev_ok) + int(rep_ok) + int(sid_ok)
+        lost = (
+            int(self.ev is not None and not ev_ok)
+            + int(self.reprint is not None and not rep_ok)
+            + int(self.only_sid is not None and not sid_ok)
+        )
+        return (ev_subset, key_overlap, preserved, -lost)
 
     def merge_if_compatible(self, other: "_PubExemptGroup") -> bool:
         ev_ok = self._ev_bucket_would_survive(other.ev)
@@ -930,6 +1000,9 @@ class _PubExemptGroup:
         return False
 
 
+_PUB_COVER_MAX = 8
+
+
 def _pub_cover_add(
     cover: List[_PubExemptGroup],
     paper: Paper,
@@ -942,15 +1015,21 @@ def _pub_cover_add(
     for g in cover:
         if g.add_paper_lossless(paper, sid, ev_keys, abs_words, p_has_ev, p_has_rep):
             return cover
-    if len(cover) < 4:
+    if len(cover) < _PUB_COVER_MAX:
         g_new = _PubExemptGroup.from_paper(paper, sid, ev_keys, abs_words)
         if g_new is not None:
             cover.append(g_new)
             return cover
         return None
+    best_g: Optional[_PubExemptGroup] = None
+    best_score: Optional[Tuple[int, int, int, int]] = None
     for g in cover:
-        if g.add_paper_if_compatible(paper, sid, ev_keys, abs_words):
-            return cover
+        score = g.paper_compat_score(paper, sid, ev_keys, abs_words)
+        if score is not None and (best_score is None or score > best_score):
+            best_score = score
+            best_g = g
+    if best_g is not None and best_g.add_paper_if_compatible(paper, sid, ev_keys, abs_words):
+        return cover
     return None
 
 
@@ -961,10 +1040,17 @@ def _pub_cover_merge(
     for og in oth_cov:
         if any(dg.merge_lossless(og) for dg in dest_cov):
             continue
-        if len(dest_cov) < 4:
+        if len(dest_cov) < _PUB_COVER_MAX:
             dest_cov.append(og.copy())
             continue
-        if any(dg.merge_if_compatible(og) for dg in dest_cov):
+        best_dg: Optional[_PubExemptGroup] = None
+        best_score: Optional[Tuple[int, int, int, int]] = None
+        for dg in dest_cov:
+            score = dg.group_compat_score(og)
+            if score is not None and (best_score is None or score > best_score):
+                best_score = score
+                best_dg = dg
+        if best_dg is not None and best_dg.merge_if_compatible(og):
             continue
         return None
     return dest_cov

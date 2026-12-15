@@ -1122,6 +1122,7 @@ class PDData:
         self,
         paper_ids: Collection[str],
         *,
+        require_order: Optional[Dict[str, int]] = None,
         disallow_partners: Optional[Dict[str, Set[str]]] = None,
         altered_order: Optional[Dict[str, int]] = None,
     ) -> "PDData":
@@ -1132,14 +1133,26 @@ class PDData:
         scoped_require: Dict[str, int] = {}
         require = self.cluster_seeds_require
         if require:
-            for pid in paper_ids:
-                cid = require.get(pid)
-                if cid is not None and pid not in scoped_require:
-                    new_cid = cid_map.get(cid)
-                    if new_cid is None:
-                        new_cid = len(cid_map)
-                        cid_map[cid] = new_cid
-                    scoped_require[pid] = new_cid
+            matched_pids = [pid for pid in paper_id_set if pid in require]
+            if len(matched_pids) > 1:
+                if require_order is not None:
+                    matched_pids.sort(key=require_order.__getitem__)
+                elif len(require) <= 4 * len(matched_pids):
+                    matched_set = set(matched_pids)
+                    matched_pids = [pid for pid in require if pid in matched_set]
+                else:
+                    req_ord = self.__dict__.get("_require_order_cache")
+                    if req_ord is None or len(req_ord) != len(require):
+                        req_ord = {pid: idx for idx, pid in enumerate(require)}
+                        self.__dict__["_require_order_cache"] = req_ord
+                    matched_pids.sort(key=req_ord.__getitem__)
+            for pid in matched_pids:
+                cid = require[pid]
+                new_cid = cid_map.get(cid)
+                if new_cid is None:
+                    new_cid = len(cid_map)
+                    cid_map[cid] = new_cid
+                scoped_require[pid] = new_cid
         sub.cluster_seeds_require = scoped_require
         sub.max_seed_cluster_id = len(cid_map)
         if self.cluster_seeds_disallow:
@@ -1154,6 +1167,7 @@ class PDData:
         else:
             sub.cluster_seeds_disallow = set()
         sub.__dict__.pop("_disallow_partners_cache", None)
+        sub.__dict__.pop("_require_order_cache", None)
         if self.altered_cluster_papers is not None:
             if not scoped_require or not self.altered_cluster_papers:
                 sub.altered_cluster_papers = []

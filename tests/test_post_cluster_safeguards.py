@@ -3491,3 +3491,66 @@ class TestReviewRegressionFixes:
         assert len(out) == 2 * n_blocks
         assert sum(len(v) for v in out.values()) == 3 * n_blocks
         assert dt < 4.0, f"TIMO predict_one across {n_blocks} seeded blocks took {dt:.2f}s"
+
+    def test_incremental_pub_cover_handles_alternating_pairwise_intersecting_uri_sets(self):
+        # Astra round-30 #1: alternating {a,b}, {b,c}, {c,a} URI sets (even with extra per-record
+        # URIs) must not collapse {a,b} and {b,c} into {b} and trigger quadratic scalar scans
+        # (~2.6s / 960k calls at 2,400 records before fix).
+        import time
+        from unittest.mock import patch
+
+        for noisy in (False, True):
+            n = 2400
+            papers = {
+                str(i): _paper(
+                    title="Sample title",
+                    source="Springer",
+                    source_id=str(i),
+                    source_uris=list(("ab", "bc", "ca")[i % 3]) + ([f"u{i}"] if noisy else []),
+                )
+                for i in range(n)
+            }
+            ds = PDData(papers, name=f"inc_tri_uris_{noisy}", mode="inference", cluster_seeds={"0": {"1": "require"}})
+            clusterer = Clusterer(FeaturizationInfo(), None, n_jobs=1)
+
+            orig = ds.has_post_cluster_conflict
+            calls = 0
+
+            def counting(*args, **kwargs):
+                nonlocal calls
+                calls += 1
+                return orig(*args, **kwargs)
+
+            t0 = time.perf_counter()
+            with patch.object(ds, "has_post_cluster_conflict", side_effect=counting):
+                out = clusterer.predict_incremental(list(ds.papers), ds)
+            dt = time.perf_counter() - t0
+            assert len(out) == 1 and len(out["0"]) == n
+            assert calls == 0, f"expected 0 scalar conflict calls (noisy={noisy}), got {calls}"
+            assert dt < 1.0, f"alternating URI cover (noisy={noisy}) took {dt:.2f}s"
+
+    def test_timo_unrelated_block_preserves_seed_tiebreak_order(self):
+        # Astra round-30 #2: subset_for_seeds must preserve cluster_seeds_require insertion order
+        # so adding an unrelated block does not flip equal-distance tie-breaking in predict_incremental.
+        from s2apler.timo.interface import Instance, Predictor, PredictorConfig
+
+        pr = Predictor.__new__(Predictor)
+        pr._config = PredictorConfig(n_jobs=1)
+        pr.clusterer = Clusterer(FeaturizationInfo(), _ConstantClassifier(0.1), n_jobs=1)
+        pr.clusterer.set_params({"eps": 0.5})
+
+        for ids in ("cdabu", "cdabuz", "abcduz"):
+            papers = {
+                i: {
+                    "sourced_paper_id": i,
+                    "block": "y" if i == "z" else "x",
+                    "title": "Analysis of stellar formation" if i != "z" else "Dental surgery",
+                    "year": 2020,
+                    "authors": [{"author_info_first": "John", "author_info_last": "Smith"}],
+                }
+                for i in ids
+            }
+            inst = Instance(papers=papers, cluster_seeds={"a": {"b": "require"}, "c": {"d": "require"}})
+            pred = pr.predict_one(inst).prediction
+            u_cluster = next(frozenset(v) for v in pred.values() if "u" in v)
+            assert u_cluster == frozenset({"a", "b", "u"}), f"ids={ids} assigned u to {sorted(u_cluster)}"
