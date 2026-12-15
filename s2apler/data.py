@@ -261,7 +261,6 @@ _BOILERPLATE_PREFIXES = (
     "issue information ",
     "correspondence to author",
     "correspondence email",
-    "book reviews ",
 )
 
 
@@ -322,13 +321,18 @@ def _same_long_abstract(p1: "Paper", p2: "Paper") -> bool:
     return len(wa & wb) / len(wa | wb) >= 0.85
 
 
+def _shares_direct_work_id(p1: "Paper", p2: "Paper") -> bool:
+    """True when two records share a direct work identifier (DOI, PMID, or arXiv ID)."""
+    return bool(
+        (p1.doi and p1.doi == p2.doi)
+        or (p1.pmid and p1.pmid == p2.pmid)
+        or (p1.arxiv_id and p1.arxiv_id == p2.arxiv_id)
+    )
+
+
 def _shares_work_evidence(p1: "Paper", p2: "Paper") -> bool:
     """True when strong positive identity evidence connects two records of the same work."""
-    if p1.doi and p2.doi and p1.doi == p2.doi:
-        return True
-    if p1.pmid and p2.pmid and p1.pmid == p2.pmid:
-        return True
-    if p1.arxiv_id and p2.arxiv_id and p1.arxiv_id == p2.arxiv_id:
+    if _shares_direct_work_id(p1, p2):
         return True
     if p1.source_uris and p2.source_uris and not set(p1.source_uris).isdisjoint(p2.source_uris):
         return True
@@ -348,6 +352,8 @@ def _is_boilerplate_title(title: Optional[str]) -> bool:
         return False
     norm = " ".join(title.lower().split())
     if norm in _BOILERPLATE_EXACT:
+        return True
+    if norm.startswith("book reviews ") and len(norm.split()) <= 6:
         return True
     return norm.startswith(_BOILERPLATE_PREFIXES)
 
@@ -460,6 +466,7 @@ def _has_unrelated_works(recs: List["Paper"], min_count: int = 3) -> bool:
 def _filter_poison_dois(
     papers: Dict[str, "Paper"],
     rejected_by_pdf: Optional[Dict[str, Set[str]]] = None,
+    explicit_arxiv_ids: Optional[Dict[str, Any]] = None,
 ) -> None:
     """Drop DOIs reused across unrelated works in one block (short journal codes or contaminated issue DOIs)."""
     groups: Dict[Tuple[Any, str], List[str]] = defaultdict(list)
@@ -477,10 +484,16 @@ def _filter_poison_dois(
         else:
             is_poison = _has_unrelated_works(recs, min_count=3)
         if is_poison:
+            doi_arxiv = extract_arxiv_id(None, None, doi, None)
             for pid in ids:
-                if rejected_by_pdf is not None and (pdf_hash := papers[pid].pdf_hash):
-                    rejected_by_pdf[pdf_hash].add(doi)
-                papers[pid] = papers[pid]._replace(doi=None)
+                paper = papers[pid]
+                if rejected_by_pdf is not None and paper.pdf_hash:
+                    rejected_by_pdf[paper.pdf_hash].add(doi)
+                new_arxiv = paper.arxiv_id
+                if doi_arxiv is not None and paper.arxiv_id == doi_arxiv:
+                    explicit = explicit_arxiv_ids.get(pid) if explicit_arxiv_ids else None
+                    new_arxiv = extract_arxiv_id(paper.source, paper.source_id, None, explicit)
+                papers[pid] = paper._replace(doi=None, arxiv_id=new_arxiv)
 
 
 def _running_headers(papers: Dict[str, "Paper"], containers: Set[str]) -> Set[str]:
@@ -771,6 +784,7 @@ class PDData:
         logger.debug("loading papers")
         self.papers = self.maybe_load_json(papers)
         rejected_by_pdf: Dict[str, Set[str]] = defaultdict(set)
+        explicit_arxiv_ids: Dict[str, Any] = {}
 
         # convert dictionary to namedtuples for memory reduction
         for sourced_paper_id, paper in self.papers.items():
@@ -780,6 +794,9 @@ class PDData:
             pdf_hash = _blank_to_none(paper.get("pdf_hash", None))
             if pdf_hash and normalized_doi and doi is None:
                 rejected_by_pdf[pdf_hash].add(normalized_doi)
+            raw_arxiv_id = paper.get("arxiv_id", None)
+            if raw_arxiv_id is not None:
+                explicit_arxiv_ids[sourced_paper_id] = raw_arxiv_id
             self.papers[sourced_paper_id] = Paper(
                 title=paper.get("title", ""),
                 abstract=paper.get("abstract", None),
@@ -909,7 +926,7 @@ class PDData:
         logger.debug("preprocessing papers")
         self.papers = preprocess_papers_parallel(self.papers, self.n_jobs)
         logger.debug("preprocessed papers")
-        _filter_poison_dois(self.papers, rejected_by_pdf)
+        _filter_poison_dois(self.papers, rejected_by_pdf, explicit_arxiv_ids)
         self.multi_doi_pdf_hashes = self.get_multi_doi_pdf_hashes()
         if rejected_by_pdf:
             # Dropping an invalid/multi-DOI field must not reactivate a container PDF.

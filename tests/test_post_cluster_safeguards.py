@@ -948,3 +948,159 @@ class TestRealLifeEdgeCases:
         f1, _ = many_pairs_featurize([("1", "2", 0)], ds1, FeaturizationInfo(), n_jobs=1, backend="python")
         f2, _ = many_pairs_featurize([("3", "4", 0)], ds2, FeaturizationInfo(), n_jobs=1, backend="python")
         assert f1.shape[0] == 1 and f2.shape[0] == 1
+
+    def test_refinement_deduplicates_id_group_pairs_and_prevents_average_linkage_dilution(self):
+        # P1 #1: two large conflicting PMID groups sharing a pdf_hash must still split cleanly.
+        papers_pmid = {}
+        for i in range(40):
+            papers_pmid[f"a{i}"] = _paper(
+                title="Short Note", authors=[("Alice", "Smith")], year=2010, pmid="11111", pdf_hash="h1"
+            )
+            papers_pmid[f"b{i}"] = _paper(
+                title="Short Note", authors=[("Bob", "Jones")], year=2022, pmid="22222", pdf_hash="h1"
+            )
+        ds_pmid = PDData(papers_pmid, name="pmid_groups", mode="inference")
+        clusterer = Clusterer(FeaturizationInfo(), _ConstantClassifier(0.05), n_jobs=1)
+        clusterer.set_params({"eps": 0.5})
+        clusters_pmid, _ = clusterer.predict({"b1": list(papers_pmid)}, ds_pmid)
+        assert sorted(len(g) for g in clusters_pmid.values()) == [40, 40]
+
+        # P1 #2: single conflicting publisher pair inside two 200-record groups must not dilute below eps.
+        papers_dilute = {}
+        for g, pdf in enumerate(("pdf_a", "pdf_b")):
+            papers_dilute[f"sc{g}"] = _paper(
+                title="Clinical Notes",
+                year=2020,
+                pdf_hash=pdf,
+                source="Dynamic:SCIELO",
+                source_id=f"scielo-{g}",
+            )
+            for i in range(199):
+                papers_dilute[f"m{g}_{i}"] = _paper(
+                    title="Clinical Notes",
+                    year=2020,
+                    pdf_hash=pdf,
+                    source="MAG",
+                    source_id=f"mag-{g}-{i}",
+                )
+        ds_dilute = PDData(papers_dilute, name="dilution", mode="inference")
+        clusters_dilute, _ = clusterer.predict({"b1": list(papers_dilute)}, ds_dilute)
+        assert sorted(len(g) for g in clusters_dilute.values()) == [200, 200]
+        sc_groups = {k for k, v in clusters_dilute.items() if "sc0" in v or "sc1" in v}
+        assert len(sc_groups) == 2
+
+    def test_required_links_and_shared_work_ids_preserved_in_batch_and_incremental(self):
+        # P1 #3: A-B share DOI X, B-C are required (or zero-distance partial supervision), A-C conflict on DOI.
+        papers = {
+            "A": _paper(
+                title="Short Note", authors=[("Alice", "Smith")], year=2010, doi="10.1000/x", source="Crossref"
+            ),
+            "B": _paper(title="Short Note", authors=[("Alice", "Smith")], year=2010, doi="10.1000/x", source="MAG"),
+            "C": _paper(title="Short Note", authors=[("Bob", "Jones")], year=2022, doi="10.1000/y", source="Crossref"),
+        }
+        clusterer = Clusterer(FeaturizationInfo(), _ConstantClassifier(0.2), n_jobs=1)
+        clusterer.set_params({"eps": 0.5})
+
+        ds_seed = PDData(
+            {k: dict(v) for k, v in papers.items()},
+            name="req_seed_chain",
+            mode="inference",
+            cluster_seeds={"B": {"C": "require"}},
+        )
+        batch_seed, _ = clusterer.predict({"b1": ["A", "B", "C"]}, ds_seed)
+        inc_seed = clusterer.predict_incremental(["A", "B", "C"], ds_seed)
+        assert {frozenset(g) for g in batch_seed.values()} == {frozenset({"A", "B", "C"})}
+        assert {frozenset(g) for g in inc_seed.values()} == {frozenset({"A", "B", "C"})}
+
+        ds_sup = PDData({k: dict(v) for k, v in papers.items()}, name="partial_sup_chain", mode="inference")
+        batch_sup, _ = clusterer.predict({"b1": ["A", "B", "C"]}, ds_sup, partial_supervision={("B", "C"): 0})
+        assert {frozenset(g) for g in batch_sup.values()} == {frozenset({"A", "B", "C"})}
+
+    def test_pdf_reattachment_checks_conflicts_including_previously_reattached_copies(self):
+        # P2 #4: two conflicting Grobid records + one Sage anchor sharing pdf_hash must not all merge.
+        papers = {
+            "g1": _paper(title="Study", pdf_hash="h9", source="Grobid", source_id="g1", allow_merge_distinct_ids=False),
+            "g2": _paper(title="Study", pdf_hash="h9", source="Grobid", source_id="g2", allow_merge_distinct_ids=False),
+            "s1": _paper(title="Study", pdf_hash="h9", source="Sage", source_id="s1"),
+        }
+        ds = PDData(papers, name="pdf_reattach_conflict", mode="inference")
+        clusterer = Clusterer(FeaturizationInfo(), _ConstantClassifier(0.85), n_jobs=1)
+        clusterer.set_params({"eps": 0.5})
+        clusters, _ = clusterer.predict({"b1": ["g1", "g2", "s1"]}, ds)
+        groups = {frozenset(g) for g in clusters.values()}
+        assert not any({"g1", "g2"} <= g for g in groups)
+        assert any("s1" in g and len(g) == 2 for g in groups)
+
+    def test_incremental_order_independence_and_missing_only_seeds_fallback(self):
+        # P2 #5: request order must not change incremental cluster membership.
+        base = {
+            "a": _paper(title="Clinical Notes", pdf_hash="hp", source="MAG", source_id="a"),
+            "b": _paper(title="Clinical Notes", pdf_hash="hp", source="Crossref", source_id="b"),
+            "c": _paper(title="Clinical Notes", pdf_hash="hp", source="Dynamic:SCIELO", source_id="sc-c"),
+            "d": _paper(title="Clinical Notes", pdf_hash="hp", source="Dynamic:SCIELO", source_id="sc-d"),
+        }
+        clusterer = Clusterer(FeaturizationInfo(), _ConstantClassifier(0.05), n_jobs=1)
+        clusterer.set_params({"eps": 0.5})
+        ds1 = PDData(
+            {k: dict(base[k]) for k in ["a", "b", "c", "d"]},
+            name="inc_order_1",
+            mode="inference",
+            cluster_seeds={"a": {"b": "require"}},
+        )
+        ds2 = PDData(
+            {k: dict(base[k]) for k in ["a", "b", "d", "c"]},
+            name="inc_order_2",
+            mode="inference",
+            cluster_seeds={"a": {"b": "require"}},
+        )
+        out1 = clusterer.predict_incremental(["a", "b", "c", "d"], ds1)
+        out2 = clusterer.predict_incremental(["a", "b", "d", "c"], ds2)
+        assert {frozenset(g) for g in out1.values()} == {frozenset(g) for g in out2.values()}
+
+        # P2 #7: predict_incremental with only missing seed IDs falls back to clustering present papers.
+        ds_missing = PDData(
+            {
+                "p1": _paper(title="Shared Study Title", authors=[("Alice", "Smith")], source="Crossref"),
+                "p2": _paper(title="Shared Study Title", authors=[("Alice", "Smith")], source="MAG"),
+            },
+            name="missing_only_seeds",
+            mode="inference",
+            cluster_seeds={"missing1": {"missing2": "require"}},
+        )
+        out_missing = clusterer.predict_incremental(["p1", "p2"], ds_missing)
+        assert {frozenset(g) for g in out_missing.values()} == {frozenset({"p1", "p2"})}
+
+    def test_poison_arxiv_doi_clears_derived_arxiv_id_but_preserves_independent_evidence(self):
+        # P2 #6: poisoned 10.48550/arXiv.* DOI must clear DOI-derived arxiv_id while preserving independent arxiv_id.
+        papers = {
+            "p1": _paper(
+                title="Quantum Optics in Superconducting Cavities",
+                authors=[("Alice", "Smith")],
+                year=2018,
+                doi="10.48550/arXiv.2401.00123",
+                source="MAG",
+            ),
+            "p2": _paper(
+                title="Agricultural Nitrogen Runoff in Tropical Basins",
+                authors=[("Bob", "Jones")],
+                year=2020,
+                doi="10.48550/arXiv.2401.00123",
+                source="Crossref",
+            ),
+            "p3": _paper(
+                title="Medieval Maritime Trade Routes in Scandinavia",
+                authors=[("Carol", "Brown")],
+                year=2022,
+                doi="10.48550/arXiv.2401.00123",
+                source="ArXiv",
+                source_id="2401.00123",
+            ),
+        }
+        ds = PDData(papers, name="poison_arxiv_doi", mode="inference")
+        assert ds.papers["p1"].doi is None and ds.papers["p1"].arxiv_id is None
+        assert ds.papers["p2"].doi is None and ds.papers["p2"].arxiv_id is None
+        assert ds.papers["p3"].doi is None and ds.papers["p3"].arxiv_id == "2401.00123"
+        clusterer = Clusterer(FeaturizationInfo(), _ConstantClassifier(0.95), n_jobs=1)
+        clusterer.set_params({"eps": 0.5})
+        clusters, _ = clusterer.predict({"b1": ["p1", "p2", "p3"]}, ds)
+        assert {frozenset(g) for g in clusters.values()} == {frozenset({"p1"}), frozenset({"p2"}), frozenset({"p3"})}

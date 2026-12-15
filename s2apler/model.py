@@ -8,6 +8,7 @@ from s2apler.data import (
     _doi_suffix,
     _is_boilerplate_title,
     _is_strict_publisher,
+    _shares_direct_work_id,
     condensed_offsets,
 )
 from s2apler.text import PDF_SOURCES, source_key
@@ -277,7 +278,18 @@ def _join_clusters_by_ids(
         labels = labels.copy()
         for index, pdf in copies:
             if len(anchors[pdf]) == 1:
-                labels[index] = next(iter(anchors[pdf]))
+                target_root = next(iter(anchors[pdf]))
+                old_root = find(labels[index])
+                if old_root == target_root:
+                    continue
+                pid = paper_ids[index]
+                if members and any(pdf_conflict(pid, other) for other in members[target_root]):
+                    continue
+                labels[index] = target_root
+                if members:
+                    if pid in members[old_root]:
+                        members[old_root].remove(pid)
+                    members[target_root].append(pid)
 
     # Number null-only groups consecutively, as before, so unchanged clusters keep their keys.
     renumbered: Dict[int, int] = {}
@@ -416,9 +428,7 @@ def _refine_conflicting_clusters(
 
         pos_arr = np.array(positions, dtype=np.int64)
         i_sub, j_sub = np.triu_indices(m, k=1)
-        sub_dists = distances[condensed_offsets(pos_arr[i_sub], pos_arr[j_sub], n)].copy()
-        if np.issubdtype(sub_dists.dtype, np.integer):
-            sub_dists = sub_dists.astype(np.float64)
+        sub_dists = distances[condensed_offsets(pos_arr[i_sub], pos_arr[j_sub], n)].astype(np.float64, copy=True)
         conflict_set = set(conflicts)
         # Keep non-conflicting copies that share an identical long abstract prefix together
         # when splitting a conflicting cluster, unless that prefix spans conflicting works (boilerplate).
@@ -427,7 +437,6 @@ def _refine_conflicting_clusters(
             ab = dataset.papers[pid].abstract_ngram_text
             if ab and len(ab) >= 200:
                 abs_buckets[ab[:200]].append(local_idx)
-        zero = np.asarray(0.0, dtype=sub_dists.dtype)
         disallow_pairs = set() if ignore_cluster_seeds else dataset.cluster_seeds_disallow
         for bucket in abs_buckets.values():
             if len(bucket) < 2:
@@ -443,9 +452,11 @@ def _refine_conflicting_clusters(
                 if disallow_pairs and ((pid_a, pid_b) in disallow_pairs or (pid_b, pid_a) in disallow_pairs):
                     continue
                 sub_offset = a * m - a * (a + 1) // 2 + (b - a - 1)
-                sub_dists[sub_offset] = zero
-        # Propagate conflicts across records in this cluster that share a direct work ID
-        # (DOI, PMID, arXiv ID) so a third-party copy of work B cannot land in work A's subcluster.
+                sub_dists[sub_offset] = 0.0
+
+        # Resolve must-link groups (shared direct work IDs, require seeds, and zero-distance
+        # partial supervision) before applying heuristic conflicts so required links are never split
+        # and conflicts propagate cleanly across all members of each distinct work group.
         id_parent = list(range(m))
 
         def _id_find(x: int) -> int:
@@ -454,13 +465,22 @@ def _refine_conflicting_clusters(
                 x = id_parent[x]
             return x
 
-        seen_work_id: Dict[Tuple[str, str], int] = {}
+        def _id_union(x: int, y: int) -> None:
+            rx, ry = _id_find(x), _id_find(y)
+            if rx != ry:
+                id_parent[ry] = rx
+
+        require_seeds = {} if ignore_cluster_seeds else dataset.cluster_seeds_require
+        seen_work_id: Dict[Tuple[str, Any], int] = {}
+        local_pos_by_pid: Dict[str, int] = {}
         for local_idx, pid in enumerate(member_pids):
+            local_pos_by_pid[pid] = local_idx
             paper = dataset.papers[pid]
             for key in (
                 (("doi", paper.doi) if paper.doi else None),
                 (("pmid", paper.pmid) if paper.pmid else None),
                 (("arxiv_id", paper.arxiv_id) if paper.arxiv_id else None),
+                (("seed", require_seeds[pid]) if pid in require_seeds else None),
             ):
                 if key is None:
                     continue
@@ -468,20 +488,29 @@ def _refine_conflicting_clusters(
                 if first_idx is None:
                     seen_work_id[key] = local_idx
                 else:
-                    ra, rb = _id_find(first_idx), _id_find(local_idx)
-                    if ra != rb:
-                        id_parent[rb] = ra
+                    _id_union(first_idx, local_idx)
+        if partial_supervision:
+            for (pid_a, pid_b), val in partial_supervision.items():
+                if val == 0:
+                    idx_a = local_pos_by_pid.get(pid_a)
+                    idx_b = local_pos_by_pid.get(pid_b)
+                    if idx_a is not None and idx_b is not None:
+                        _id_union(idx_a, idx_b)
 
         id_groups: Dict[int, List[int]] = defaultdict(list)
         for local_idx in range(m):
             id_groups[_id_find(local_idx)].append(local_idx)
 
-        require_seeds = {} if ignore_cluster_seeds else dataset.cluster_seeds_require
-        propagated_conflicts: Set[Tuple[int, int]] = set(conflicts)
+        propagated_conflicts: Set[Tuple[int, int]] = set()
+        seen_group_pairs: Set[Tuple[int, int]] = set()
         for a, b in conflicts:
             ra, rb = _id_find(a), _id_find(b)
             if ra == rb:
                 continue
+            group_pair = (ra, rb) if ra < rb else (rb, ra)
+            if group_pair in seen_group_pairs:
+                continue
+            seen_group_pairs.add(group_pair)
             for x in id_groups[ra]:
                 pid_x = member_pids[x]
                 for y in id_groups[rb]:
@@ -494,12 +523,36 @@ def _refine_conflicting_clusters(
                         continue
                     propagated_conflicts.add((x, y) if x < y else (y, x))
 
-        disallow = np.asarray(LARGE_DISTANCE, dtype=sub_dists.dtype)
+        if not propagated_conflicts:
+            continue
+
+        for group in id_groups.values():
+            if len(group) < 2:
+                continue
+            for x, y in combinations(group, 2):
+                pid_x, pid_y = member_pids[x], member_pids[y]
+                if disallow_pairs and ((pid_x, pid_y) in disallow_pairs or (pid_y, pid_x) in disallow_pairs):
+                    continue
+                if partial_supervision:
+                    sup_val = partial_supervision.get((pid_x, pid_y), partial_supervision.get((pid_y, pid_x)))
+                    if sup_val is not None and sup_val != 0:
+                        continue
+                sub_offset = x * m - x * (x + 1) // 2 + (y - x - 1)
+                sub_dists[sub_offset] = 0.0
+
+        sub_model = make_cluster_model()
+        raw_eps = getattr(sub_model, "eps", None)
+        if raw_eps is None:
+            raw_eps = getattr(sub_model, "distance_threshold", None)
+        eps = float(raw_eps) if raw_eps is not None else 1.0
+        # Scale the conflict penalty with m^2 so average linkage cannot dilute even a single
+        # conflicting pair below eps across large groups (sub_dists is float64).
+        disallow = max(float(LARGE_DISTANCE), float(m * m) * (max(eps, 0.0) + 1.0))
+        sub_dists[sub_dists >= LARGE_DISTANCE] = disallow
         for a, b in propagated_conflicts:
             sub_offset = a * m - a * (a + 1) // 2 + (b - a - 1)
             sub_dists[sub_offset] = disallow
 
-        sub_model = make_cluster_model()
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", category=EfficiencyWarning)
             sub_model.fit(sub_dists)
@@ -1334,19 +1387,24 @@ class Clusterer:
             pred_clusters[f"{cluster_id}"].append(papers_id)
         seeds = list(cluster_seeds_require)
         if not seeds:
-            return {}
+            present_block = [pid for pid in dict.fromkeys(block_papers) if pid in dataset.papers]
+            if not present_block:
+                return {}
+            reclustered_output, _ = self.predict({"block": present_block}, dataset)
+            return {str(i): members for i, members in enumerate(reclustered_output.values())}
         check_conflicts = self.use_default_constraints_as_supervision and hasattr(dataset, "has_post_cluster_conflict")
         disallow_partners = (
             dataset._disallow_partners()
             if self.use_default_constraints_as_supervision and dataset.cluster_seeds_disallow
             else {}
         )
-        unassigned = list(
-            dict.fromkeys(
+        unassigned = sorted(
+            {
                 paper_id
                 for paper_id in block_papers
                 if paper_id in dataset.papers and paper_id not in cluster_seeds_require
-            )
+            },
+            key=lambda pid: (0, int(pid), pid) if pid.isdigit() else (1, 0, pid),
         )
         if unassigned:
             distances = chain.from_iterable(self._incremental_distances(dataset, unassigned, seeds))
@@ -1368,10 +1426,16 @@ class Clusterer:
                     members_in_cluster = pred_clusters[f"{orig_cluster_id}"]
                     if disallowed_for_paper and any(member in disallowed_for_paper for member in members_in_cluster):
                         continue
-                    if check_conflicts and any(
-                        dataset.has_post_cluster_conflict(unassigned_paper, member) for member in members_in_cluster
-                    ):
-                        continue
+                    if check_conflicts:
+                        p_unassigned = dataset.papers[unassigned_paper]
+                        shares_id = any(
+                            _shares_direct_work_id(p_unassigned, dataset.papers[member])
+                            for member in members_in_cluster
+                        )
+                        if not shares_id and any(
+                            dataset.has_post_cluster_conflict(unassigned_paper, member) for member in members_in_cluster
+                        ):
+                            continue
                     best_cluster_id = cluster_id
                     best_dist = average_dist
                 if best_cluster_id is not None:
