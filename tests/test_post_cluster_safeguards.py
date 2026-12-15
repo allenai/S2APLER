@@ -1833,3 +1833,91 @@ class TestReviewRegressionFixes:
             tracemalloc.stop()
         assert len(pred) == 2
         assert peak < 5 * 1024 * 1024, f"sparse-publisher null-title join peaked at {peak / (1024 * 1024):.1f} MiB"
+
+    def test_batched_pdf_join_attaches_compatible_active_nulls_to_inert_titled_anchor(self):
+        # Astra round-9 #1: 1 inert titled Grobid + 8 URI-linked null-title Springer sharing a PDF
+        # must merge into 1 cluster, while 9 conflicting Springers must not bridge through the anchor.
+        clusterer = Clusterer(
+            FeaturizationInfo(),
+            _ConstantClassifier(0.9),
+            n_jobs=1,
+            use_default_constraints_as_supervision=True,
+        )
+        clusterer.set_params({"eps": 0.5})
+
+        papers_compat = {
+            "t": _paper(title="Alpha Study", source="Grobid", pdf_hash="h", source_uris=["https://x.org/1"])
+        }
+        for i in range(8):
+            papers_compat[f"s{i}"] = _paper(
+                title=None, source="Springer", source_id=f"id_{i}", pdf_hash="h", source_uris=["https://x.org/1"]
+            )
+        ds_compat = PDData(papers_compat, name="inert_titled_compat", mode="inference")
+        pred_compat, _ = clusterer.predict({"b": list(papers_compat)}, ds_compat)
+        assert len(pred_compat) == 1
+
+        papers_conflict = {"t": _paper(title="Alpha Study", source="Grobid", pdf_hash="h")}
+        for i in range(9):
+            papers_conflict[f"s{i}"] = _paper(title=None, source="Springer", source_id=f"id_{i}", pdf_hash="h")
+        ds_conflict = PDData(papers_conflict, name="inert_titled_conflict", mode="inference")
+        pred_conflict, _ = clusterer.predict({"b": list(papers_conflict)}, ds_conflict)
+        assert len(pred_conflict) == 9
+
+    def test_streaming_pdf_join_with_shared_long_abstracts_uses_linear_memory(self):
+        # Astra round-9 #2: 2,000 null-title Springer papers with distinct source IDs and 30-word
+        # overlapping abstracts must not materialize a quadratic ~108 MiB abstract match matrix.
+        import tracemalloc
+
+        common = " ".join(f"commonword{w:02d}" for w in range(30))
+        n = 2000
+        papers = {
+            f"s{i}": _paper(
+                title=None,
+                source="Springer",
+                source_id=f"id_{i}",
+                pdf_hash="h",
+                abstract=f"unique{i:04d} {common}",
+            )
+            for i in range(n)
+        }
+        ds = PDData(papers, name="streaming_abs_mem", mode="inference")
+        clusterer = Clusterer(
+            FeaturizationInfo(),
+            _ConstantClassifier(0.9),
+            n_jobs=1,
+            use_default_constraints_as_supervision=True,
+        )
+        clusterer.set_params({"eps": 0.5})
+        tracemalloc.start()
+        try:
+            pred, _ = clusterer.predict({"b": list(papers)}, ds)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        assert len(pred) == 1
+        assert peak < 25 * 1024 * 1024, f"streaming shared-abstract join peaked at {peak / (1024 * 1024):.1f} MiB"
+
+    def test_explicit_must_link_takes_precedence_over_pdf_join_with_disallow(self):
+        # Astra round-9 #3: a-b share PDF, b-c must-linked, a-c disallowed -> {a}, {b, c} for both
+        # titled and untitled c, via cluster_seeds or partial_supervision.
+        clusterer = Clusterer(
+            FeaturizationInfo(),
+            _ConstantClassifier(0.9),
+            n_jobs=1,
+            use_default_constraints_as_supervision=True,
+        )
+        clusterer.set_params({"eps": 0.5})
+        for c_title in ("Charlie", None):
+            for mode in ("seeds", "ps"):
+                papers = {
+                    "a": _paper(title="Alpha", pdf_hash="h"),
+                    "b": _paper(title="Beta", pdf_hash="h"),
+                    "c": _paper(title=c_title, pdf_hash=None),
+                }
+                seeds = {"b": {"c": "require"}, "a": {"c": "disallow"}} if mode == "seeds" else None
+                psup: dict[tuple[str, str], int | float] = (
+                    {("b", "c"): 0.0, ("a", "c"): LARGE_DISTANCE} if mode == "ps" else {}
+                )
+                ds = PDData(papers, cluster_seeds=seeds, name=f"ml_vs_pdf_{c_title}_{mode}", mode="inference")
+                pred, _ = clusterer.predict({"b": ["a", "b", "c"]}, ds, partial_supervision=psup)
+                assert {frozenset(g) for g in pred.values()} == {frozenset({"a"}), frozenset({"b", "c"})}

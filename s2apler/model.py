@@ -5,6 +5,7 @@ from s2apler.featurizer import FeaturizationInfo, paper_featurizer
 from s2apler.data import (
     PDData,
     Paper,
+    _AbstractIndex,
     _BlockConstraints,
     _doi_conflict,
     _doi_suffix,
@@ -12,7 +13,6 @@ from s2apler.data import (
     _is_strict_publisher,
     _pmid_conflict,
     _publisher_conflict,
-    _same_long_abstract_matrix,
     _shares_work_evidence,
     _short_title,
     _surname,
@@ -666,6 +666,111 @@ def _reattach_conflicts(
     return False
 
 
+def _propagated_cannot_links(
+    block_paper_ids: List[str],
+    dataset: PDData,
+    partial_supervision: Dict[Tuple[str, str], Union[int, float]],
+    *,
+    dont_merge_cluster_seeds: bool = True,
+    ignore_cluster_seeds: bool = False,
+) -> Set[Tuple[str, str]]:
+    """Infer transitive cannot-link pairs implied by explicit must-links + cannot-links in one block.
+
+    If (b, c) are explicitly must-linked and (a, c) are explicitly disallowed, then (a, b) cannot
+    belong to the same cluster either (even if a and b share a pdf_hash or c lacks a title).
+    """
+    has_req = (not ignore_cluster_seeds) and bool(dataset.cluster_seeds_require)
+    has_dis = bool(dataset.cluster_seeds_disallow)
+    has_ps = bool(partial_supervision)
+    if not (has_req or has_ps):
+        return set()
+    if not (has_dis or has_ps or (dont_merge_cluster_seeds and has_req)):
+        return set()
+
+    block_set = set(block_paper_ids)
+    direct_cannot: Set[Tuple[str, str]] = set()
+    if has_dis:
+        for pa, pb in dataset.cluster_seeds_disallow:
+            if pa in block_set and pb in block_set and pa != pb:
+                direct_cannot.add((pa, pb) if pa < pb else (pb, pa))
+    if has_ps:
+        for (pa, pb), dist_val in partial_supervision.items():
+            if dist_val >= LARGE_DISTANCE and pa in block_set and pb in block_set and pa != pb:
+                direct_cannot.add((pa, pb) if pa < pb else (pb, pa))
+
+    ml_parent: Dict[str, str] = {}
+
+    def _find(x: str) -> str:
+        while ml_parent[x] != x:
+            ml_parent[x] = ml_parent[ml_parent[x]]
+            x = ml_parent[x]
+        return x
+
+    def _union(pa: str, pb: str) -> None:
+        key = (pa, pb) if pa < pb else (pb, pa)
+        if key in direct_cannot:
+            return
+        if pa not in ml_parent:
+            ml_parent[pa] = pa
+        if pb not in ml_parent:
+            ml_parent[pb] = pb
+        ra, rb = _find(pa), _find(pb)
+        if ra != rb:
+            ml_parent[rb] = ra
+
+    req_groups: Dict[int, List[str]] = defaultdict(list)
+    if has_req:
+        for pid in block_paper_ids:
+            cid = dataset.cluster_seeds_require.get(pid)
+            if cid is not None:
+                req_groups[cid].append(pid)
+        for pids in req_groups.values():
+            for other in pids[1:]:
+                _union(pids[0], other)
+
+    ps_zero_linked = False
+    if has_ps:
+        for (pa, pb), dist_val in partial_supervision.items():
+            if dist_val == 0 and pa in block_set and pb in block_set and pa != pb:
+                _union(pa, pb)
+                ps_zero_linked = True
+
+    if not ml_parent:
+        return set()
+
+    comps: Dict[str, List[str]] = defaultdict(list)
+    for pid in ml_parent:
+        comps[_find(pid)].append(pid)
+
+    # Distinct require-seed groups also act as cannot-links when dont_merge_cluster_seeds is set,
+    # which can imply new cannot-links if a non-seeded paper is zero-linked to one of them.
+    if dont_merge_cluster_seeds and len(req_groups) > 1 and ps_zero_linked:
+        req_items = list(req_groups.values())
+        for i in range(len(req_items)):
+            for j in range(i + 1, len(req_items)):
+                pa, pb = req_items[i][0], req_items[j][0]
+                direct_cannot.add((pa, pb) if pa < pb else (pb, pa))
+
+    if not direct_cannot:
+        return set()
+
+    extra: Set[Tuple[str, str]] = set()
+    for pa, pb in direct_cannot:
+        ca = comps[_find(pa)] if pa in ml_parent else [pa]
+        cb = comps[_find(pb)] if pb in ml_parent else [pb]
+        if len(ca) == 1 and len(cb) == 1:
+            continue
+        if pa in ml_parent and pb in ml_parent and _find(pa) == _find(pb):
+            continue
+        for u in ca:
+            for v in cb:
+                if u != v:
+                    pair = (u, v) if u < v else (v, u)
+                    if pair not in direct_cannot:
+                        extra.add(pair)
+    return extra
+
+
 def _join_clusters_by_ids(
     paper_ids: List[str],
     labels: List[int],
@@ -895,7 +1000,9 @@ def _join_clusters_by_ids(
                 if not may_join_titled and ri < first_null_label:
                     ri_titled = True
 
-    def _attach_inert_roots(surviving_active: List[int], inert_roots: List[int], may_join_titled: bool) -> None:
+    def _attach_inert_roots(
+        surviving_active: List[int], inert_roots: List[int], pdf_hash: str, may_join_titled: bool
+    ) -> None:
         """Attach conflict-inert roots without ever merging two surviving_active roots together."""
         if not inert_roots:
             return
@@ -916,20 +1023,35 @@ def _join_clusters_by_ids(
                         inert_reps.append(find(ir))
             return
 
-        # may_join_titled=False: titled roots stay separate anchors; inert null roots attach to
-        # the first compatible titled anchor, then to active null reps, then to inert null reps.
+        # may_join_titled=False: titled roots stay separate anchors. Attach surviving active null
+        # roots to inert titled anchors first (checking pdf_hash conflicts so two conflicting active
+        # nulls can never bridge through one inert titled anchor), then attach inert null roots.
         active_dedup = list(dict.fromkeys(find(r) for r in surviving_active))
-        titled_anchors = [r for r in active_dedup if r < first_null_label]
+        active_titled = [r for r in active_dedup if r < first_null_label]
         active_nulls = [r for r in active_dedup if r >= first_null_label]
+        inert_titled: List[int] = []
         inert_nulls: List[int] = []
         for ir in inert_roots:
             r = find(ir)
             if r < first_null_label:
-                titled_anchors.append(r)
+                inert_titled.append(r)
             else:
                 inert_nulls.append(r)
+
+        remaining_active_nulls: List[int] = []
+        if inert_titled and active_nulls:
+            for n_root in active_nulls:
+                for t_root in inert_titled:
+                    if union(t_root, n_root, may_join_titled=False, pdf=pdf_hash):
+                        break
+                else:
+                    remaining_active_nulls.append(find(n_root))
+        else:
+            remaining_active_nulls = active_nulls
+
         if not inert_nulls:
             return
+        titled_anchors = active_titled + inert_titled
         inert_null_reps: List[int] = []
         for n_root in inert_nulls:
             attached = False
@@ -939,9 +1061,9 @@ def _join_clusters_by_ids(
                     break
             if attached:
                 continue
-            for idx, rep in enumerate(active_nulls):
+            for idx, rep in enumerate(remaining_active_nulls):
                 if union(rep, n_root, may_join_titled=False, pdf=None):
-                    active_nulls[idx] = find(rep)
+                    remaining_active_nulls[idx] = find(rep)
                     attached = True
                     break
             if attached:
@@ -1023,7 +1145,7 @@ def _join_clusters_by_ids(
             return
         if len(active_roots) <= 8:
             _pairwise_join_pdf_roots(active_roots, pdf_hash, may_join_titled=may_join_titled)
-            _attach_inert_roots(active_roots, inert_roots, may_join_titled=may_join_titled)
+            _attach_inert_roots(active_roots, inert_roots, pdf_hash, may_join_titled=may_join_titled)
             return
 
         # Bounded-memory streaming batch resolution: evaluates conflicts in O(m) linear memory
@@ -1152,7 +1274,7 @@ def _join_clusters_by_ids(
                     active_cols.append(new_col)
                     col_to_rep[new_col] = new_rep_k
 
-        _attach_inert_roots(rep_roots, inert_roots, may_join_titled=may_join_titled)
+        _attach_inert_roots(rep_roots, inert_roots, pdf_hash, may_join_titled=may_join_titled)
 
     def _join_pdf_roots(roots: List[int], pdf_hash: str, may_join_titled: bool) -> None:
         if len(roots) < 2:
@@ -1313,7 +1435,7 @@ class _PreparedConflictArrays:
                 for p in member_papers
             ]
         )
-        self.abs_matrix = _same_long_abstract_matrix(member_papers)
+        self.abs_index = _AbstractIndex.build(member_papers)
         self.is_notice = (
             np.array([pid in dataset.correction_notices for pid in member_pids], dtype=bool) if maybe_notice else None
         )
@@ -1439,11 +1561,8 @@ class _PreparedConflictArrays:
         )
         if uri_evidence is not None:
             evidence |= uri_evidence
-        if self.abs_matrix is not None:
-            uid_of, uid_match = self.abs_matrix
-            both_u = (uid_of[i_sub] >= 0) & (uid_of[j_sub] >= 0)
-            if both_u.any():
-                evidence[both_u] |= uid_match[uid_of[i_sub[both_u]], uid_of[j_sub[both_u]]]
+        if self.abs_index is not None:
+            self.abs_index.mark_matches(i_sub, j_sub, evidence)
 
         no_evidence = ~evidence
         conflict_mask = np.zeros(len(i_sub), dtype=bool)
@@ -2533,6 +2652,20 @@ class Clusterer:
         all_block_keys = list(dict.fromkeys(list(block_dict_no_null_titles) + list(block_dict_null_titles)))
         for block_key in all_block_keys:
             titled_paper_ids = block_dict.get(block_key, [])
+            null_title_paper_ids = block_dict_null_titles.get(block_key, [])
+            block_supervision = partial_supervision
+            extra_cannot_links = _propagated_cannot_links(
+                titled_paper_ids + null_title_paper_ids,
+                dataset,
+                partial_supervision,
+                dont_merge_cluster_seeds=self.dont_merge_cluster_seeds,
+                ignore_cluster_seeds=incremental_dont_use_cluster_seeds,
+            )
+            if extra_cannot_links:
+                block_supervision = dict(partial_supervision)
+                for pa, pb in extra_cannot_links:
+                    if (pa, pb) not in block_supervision and (pb, pa) not in block_supervision:
+                        block_supervision[(pa, pb)] = LARGE_DISTANCE
             if len(titled_paper_ids) > 1:
                 if block_key not in dists:
                     raise ValueError(f"No distance matrix for block {block_key!r} with {len(titled_paper_ids)} papers")
@@ -2554,6 +2687,19 @@ class Clusterer:
                     )
                 cluster_model = self.set_params(cluster_model_params, clone_flag=True)
                 distances = dists[block_key]
+                if extra_cannot_links:
+                    titled_pos = {pid: idx for idx, pid in enumerate(titled_paper_ids)}
+                    titled_extra = [
+                        (titled_pos[pa], titled_pos[pb])
+                        for pa, pb in extra_cannot_links
+                        if pa in titled_pos and pb in titled_pos
+                    ]
+                    if titled_extra:
+                        distances = distances.copy()
+                        large_val = np.asarray(LARGE_DISTANCE, dtype=distances.dtype)
+                        for ia, ib in titled_extra:
+                            u, v = (ia, ib) if ia < ib else (ib, ia)
+                            distances[u * n - u * (u + 1) // 2 + (v - u - 1)] = large_val
                 if (
                     type(cluster_model) is FastCluster
                     and cluster_model.linkage == "average"
@@ -2576,7 +2722,7 @@ class Clusterer:
                         distances,
                         dataset,
                         lambda: self.set_params(cluster_model_params, clone_flag=True),
-                        partial_supervision,
+                        block_supervision,
                         ignore_cluster_seeds=incremental_dont_use_cluster_seeds,
                     )
             else:
@@ -2591,7 +2737,7 @@ class Clusterer:
                     join_titled=True,
                     dont_merge_cluster_seeds=self.dont_merge_cluster_seeds,
                     ignore_cluster_seeds=incremental_dont_use_cluster_seeds,
-                    partial_supervision=partial_supervision,
+                    partial_supervision=block_supervision,
                 )
                 if joined_titled != labels:
                     refined_titled = _refine_conflicting_clusters(
@@ -2600,7 +2746,7 @@ class Clusterer:
                         distances,
                         dataset,
                         lambda: self.set_params(cluster_model_params, clone_flag=True),
-                        partial_supervision,
+                        block_supervision,
                         ignore_cluster_seeds=incremental_dont_use_cluster_seeds,
                     )
                     if refined_titled != joined_titled:
@@ -2612,7 +2758,7 @@ class Clusterer:
                             join_titled=True,
                             dont_merge_cluster_seeds=self.dont_merge_cluster_seeds,
                             ignore_cluster_seeds=incremental_dont_use_cluster_seeds,
-                            partial_supervision=partial_supervision,
+                            partial_supervision=block_supervision,
                         )
                     else:
                         labels = joined_titled
@@ -2620,7 +2766,6 @@ class Clusterer:
                     labels = joined_titled
 
             # Null-title papers skip the model; each starts as a singleton and joins others by ID.
-            null_title_paper_ids = block_dict_null_titles.get(block_key, [])
             next_label = max(labels, default=-1) + 1
             paper_ids_for_block = titled_paper_ids + null_title_paper_ids
             labels = labels + list(range(next_label, next_label + len(null_title_paper_ids)))
@@ -2635,7 +2780,7 @@ class Clusterer:
                     join_titled=False,
                     dont_merge_cluster_seeds=self.dont_merge_cluster_seeds,
                     ignore_cluster_seeds=incremental_dont_use_cluster_seeds,
-                    partial_supervision=partial_supervision,
+                    partial_supervision=block_supervision,
                 )
 
             block_clusters: Dict[int, List[str]] = defaultdict(list)
