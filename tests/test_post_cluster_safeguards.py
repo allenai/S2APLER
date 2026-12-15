@@ -1016,6 +1016,36 @@ class TestRealLifeEdgeCases:
         batch_sup, _ = clusterer.predict({"b1": ["A", "B", "C"]}, ds_sup, partial_supervision={("B", "C"): 0})
         assert {frozenset(g) for g in batch_sup.values()} == {frozenset({"A", "B", "C"})}
 
+        # Same chain when A and B are linked by source_uris + identical title rather than DOI.
+        uri_papers = {
+            "A": _paper(
+                title="Short Note",
+                authors=[("Alice", "Smith")],
+                year=2010,
+                doi="10.1000/x",
+                source_uris=["https://ex.org/1"],
+                source="Anansi",
+            ),
+            "B": _paper(
+                title="Short Note",
+                authors=[("Alice", "Smith")],
+                year=2010,
+                source_uris=["https://ex.org/1"],
+                source="Anansi",
+            ),
+            "C": _paper(title="Short Note", authors=[("Bob", "Jones")], year=2022, doi="10.1000/y", source="Crossref"),
+        }
+        ds_uri = PDData(
+            {k: dict(v) for k, v in uri_papers.items()},
+            name="uri_req_chain",
+            mode="inference",
+            cluster_seeds={"B": {"C": "require"}},
+        )
+        batch_uri, _ = clusterer.predict({"b1": ["A", "B", "C"]}, ds_uri)
+        inc_uri = clusterer.predict_incremental(["A", "B", "C"], ds_uri)
+        assert {frozenset(g) for g in batch_uri.values()} == {frozenset({"A", "B", "C"})}
+        assert {frozenset(g) for g in inc_uri.values()} == {frozenset({"A", "B", "C"})}
+
     def test_pdf_reattachment_checks_conflicts_including_previously_reattached_copies(self):
         # P2 #4: two conflicting Grobid records + one Sage anchor sharing pdf_hash must not all merge.
         papers = {

@@ -9,6 +9,8 @@ from s2apler.data import (
     _is_boilerplate_title,
     _is_strict_publisher,
     _shares_direct_work_id,
+    _shares_uri_title_link,
+    _strong_signals_disagree,
     condensed_offsets,
 )
 from s2apler.text import PDF_SOURCES, source_key
@@ -472,6 +474,7 @@ def _refine_conflicting_clusters(
 
         require_seeds = {} if ignore_cluster_seeds else dataset.cluster_seeds_require
         seen_work_id: Dict[Tuple[str, Any], int] = {}
+        uri_title_buckets: Dict[Tuple[str, str], List[int]] = defaultdict(list)
         local_pos_by_pid: Dict[str, int] = {}
         for local_idx, pid in enumerate(member_pids):
             local_pos_by_pid[pid] = local_idx
@@ -489,6 +492,17 @@ def _refine_conflicting_clusters(
                     seen_work_id[key] = local_idx
                 else:
                     _id_union(first_idx, local_idx)
+            if paper.source_uris and paper.title:
+                for uri in set(paper.source_uris):
+                    uri_title_buckets[uri, paper.title].append(local_idx)
+        for bucket in uri_title_buckets.values():
+            if len(bucket) < 2:
+                continue
+            for x, y in combinations(bucket, 2):
+                if _id_find(x) != _id_find(y) and not _strong_signals_disagree(
+                    dataset.papers[member_pids[x]], dataset.papers[member_pids[y]]
+                ):
+                    _id_union(x, y)
         if partial_supervision:
             for (pid_a, pid_b), val in partial_supervision.items():
                 if val == 0:
@@ -1430,6 +1444,7 @@ class Clusterer:
                         p_unassigned = dataset.papers[unassigned_paper]
                         shares_id = any(
                             _shares_direct_work_id(p_unassigned, dataset.papers[member])
+                            or _shares_uri_title_link(p_unassigned, dataset.papers[member])
                             for member in members_in_cluster
                         )
                         if not shares_id and any(

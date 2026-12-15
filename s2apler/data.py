@@ -330,6 +330,18 @@ def _shares_direct_work_id(p1: "Paper", p2: "Paper") -> bool:
     )
 
 
+def _shares_uri_title_link(p1: "Paper", p2: "Paper") -> bool:
+    """True when two records qualify for the URL+title hard-merge rule (allenai/scholar#41863)."""
+    return bool(
+        p1.title
+        and p1.title == p2.title
+        and p1.source_uris
+        and p2.source_uris
+        and not set(p1.source_uris).isdisjoint(p2.source_uris)
+        and not _strong_signals_disagree(p1, p2)
+    )
+
+
 def _shares_work_evidence(p1: "Paper", p2: "Paper") -> bool:
     """True when strong positive identity evidence connects two records of the same work."""
     if _shares_direct_work_id(p1, p2):
