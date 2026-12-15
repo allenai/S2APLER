@@ -2160,6 +2160,24 @@ def _bucket_condensed_offset_chunks(bucket: List[int], m: int, chunk_pairs: int 
         yield condensed_offsets(arr[bi], arr[bj], m)
 
 
+def _cross_condensed_offset_chunks(
+    arr_a: np.ndarray, arr_b: np.ndarray, n: int, chunk_pairs: int = 65_536
+) -> Iterator[np.ndarray]:
+    """Yield condensed offsets for the Cartesian product arr_a x arr_b in bounded chunks."""
+    na, nb = len(arr_a), len(arr_b)
+    if na == 0 or nb == 0:
+        return
+    if na > nb:
+        arr_a, arr_b = arr_b, arr_a
+        na, nb = nb, na
+    step_b = max(1, chunk_pairs // na)
+    for b0 in range(0, nb, step_b):
+        sub_b = arr_b[b0 : b0 + step_b]
+        ia = np.repeat(arr_a, len(sub_b))
+        ib = np.tile(sub_b, na)
+        yield condensed_offsets(np.minimum(ia, ib), np.maximum(ia, ib), n)
+
+
 def _condensed_offsets_to_pairs(offsets: np.ndarray, m: int) -> Tuple[np.ndarray, np.ndarray]:
     """Invert condensed_offsets for a subset of offsets without materializing triu_indices(m, k=1)."""
     if len(offsets) == 0:
@@ -2386,9 +2404,8 @@ def _augmented_cluster_conflict_mask(
                 seen_pairs.add(pair)
                 arr1 = np.asarray(gid_to_titled[pair[0]], dtype=np.int64)
                 arr2 = np.asarray(gid_to_titled[pair[1]], dtype=np.int64)
-                ia = np.repeat(arr1, len(arr2))
-                ib = np.tile(arr2, len(arr1))
-                conflict_mask[condensed_offsets(np.minimum(ia, ib), np.maximum(ia, ib), m)] = True
+                for offs in _cross_condensed_offset_chunks(arr1, arr2, m):
+                    conflict_mask[offs] = True
 
     max_chunk = 65_536
     chunk_i = max(1, max_chunk // max(1, m))
@@ -2550,9 +2567,8 @@ def _cluster_hard_cannot_mask(
                     arr_b = np.asarray(by_comp[cb], dtype=np.int64)
                     if hard_mask is None:
                         hard_mask = np.zeros(total, dtype=bool)
-                    ia = np.repeat(arr_a, len(arr_b))
-                    ib = np.tile(arr_b, len(arr_a))
-                    hard_mask[condensed_offsets(np.minimum(ia, ib), np.maximum(ia, ib), m)] = True
+                    for offs in _cross_condensed_offset_chunks(arr_a, arr_b, m):
+                        hard_mask[offs] = True
 
     if hard_mask is None or not hard_mask.any():
         return None
@@ -3544,9 +3560,8 @@ class Clusterer:
                                         distances = distances.copy()
                                         copied_dists = True
                                     arr_b = np.asarray(idxs_b, dtype=np.int64)
-                                    ia = np.repeat(arr_a, len(arr_b))
-                                    ib = np.tile(arr_b, len(arr_a))
-                                    distances[condensed_offsets(np.minimum(ia, ib), np.maximum(ia, ib), n)] = large_val
+                                    for offs in _cross_condensed_offset_chunks(arr_a, arr_b, n):
+                                        distances[offs] = large_val
                     if self.dont_merge_cluster_seeds and must_link_ctx.inherited_req_seeds:
                         eff_seed = np.full(n, -1, dtype=np.int64)
                         inherited_by_seed: Dict[int, List[int]] = defaultdict(list)
@@ -3569,9 +3584,9 @@ class Clusterer:
                                     distances = distances.copy()
                                     copied_dists = True
                                 arr_a = np.asarray(idxs_a, dtype=np.int64)
-                                ia = np.repeat(arr_a, len(other_idxs))
-                                ib = np.tile(other_idxs.astype(np.int64), len(arr_a))
-                                distances[condensed_offsets(np.minimum(ia, ib), np.maximum(ia, ib), n)] = large_val
+                                arr_b = other_idxs.astype(np.int64, copy=False)
+                                for offs in _cross_condensed_offset_chunks(arr_a, arr_b, n):
+                                    distances[offs] = large_val
                 if (
                     type(cluster_model) is FastCluster
                     and cluster_model.linkage == "average"
@@ -3788,7 +3803,8 @@ class Clusterer:
                 if idx is None:
                     idx = _GroupConflictIndex()
                     subcluster_indices[subcluster_id] = idx
-                idx.add(seed_id, dataset)
+                if seed_id in dataset.papers:
+                    idx.add(seed_id, dataset)
         disallow_partners = (
             dataset._disallow_partners()
             if self.use_default_constraints_as_supervision and dataset.cluster_seeds_disallow

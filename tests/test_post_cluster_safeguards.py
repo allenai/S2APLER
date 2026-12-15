@@ -2420,3 +2420,66 @@ class TestReviewRegressionFixes:
         pred, _ = clusterer.predict(ds.get_blocks(), ds, partial_supervision=psup)
         assert sorted(len(g) for g in pred.values()) == [1, 31]
         assert not any({"00", "31"}.issubset(g) for g in pred.values())
+
+    def test_predict_incremental_ignores_missing_seed_endpoint_when_building_conflict_index(self):
+        # Astra round-16 #1: a single-block TIMO / predict_incremental call with a require seed
+        # referencing a paper ID absent from dataset.papers must not crash with KeyError.
+        from s2apler.timo.interface import Instance, Predictor, PredictorConfig
+
+        pr = object.__new__(Predictor)
+        pr._config = PredictorConfig()
+        pr.clusterer = Clusterer(FeaturizationInfo(), _ConstantClassifier(0.9), n_jobs=1)
+        res = pr.predict_one(
+            Instance(
+                papers={"a": {"sourced_paper_id": "a", "block": "a", "title": "Title"}},
+                cluster_seeds={"a": {"missing": "require"}},
+            )
+        )
+        assert any("a" in members for members in res.prediction.values())
+
+    def test_titled_cannot_link_cartesian_propagation_chunks_offsets(self):
+        # Astra round-16 #2: two large titled require components separated by a disallow edge must
+        # chunk Cartesian-product offset writes rather than tripling peak memory (60 MiB at n=2048).
+        import tracemalloc
+        from s2apler.consts import LARGE_DISTANCE
+
+        n = 2048
+        ids = [f"p{i:04d}" for i in range(n)]
+        a, b = ids[: n // 2], ids[n // 2 :]
+        seeds = {
+            a[0]: dict.fromkeys(a[1:], "require") | {b[0]: "disallow"},
+            b[0]: dict.fromkeys(b[1:], "require"),
+        }
+        ds = PDData(
+            {pid: _paper(title="Sample Title") for pid in ids},
+            cluster_seeds=seeds,
+            name="chunked_cross_cannot_mem",
+            mode="inference",
+        )
+        clusterer = Clusterer(FeaturizationInfo(), _ConstantClassifier(0.9), n_jobs=1)
+        clusterer.set_params({"eps": 0.5})
+        x, y = np.triu_indices(n, 1)
+        dists = ((x < n // 2) != (y < n // 2)).astype(np.float16)
+        del x, y
+        dists[n // 2 - 1] = LARGE_DISTANCE
+        tracemalloc.start()
+        try:
+            pred, _ = clusterer.predict({"b": ids}, ds, dists={"b": dists})
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        assert len(pred) == 2
+        assert peak < 35 * 1024 * 1024, f"titled cannot-link propagation peaked at {peak / (1024 * 1024):.1f} MiB"
+
+    def test_string_and_malformed_years_do_not_crash_conflict_screening(self):
+        # Astra round-16 #3: direct PDData callers may supply numeric string or malformed year values.
+        clusterer = Clusterer(FeaturizationInfo(), _ConstantClassifier(0.9), n_jobs=1)
+        clusterer.set_params({"eps": 0.5})
+        for raw_year in ("2020", " 2020 ", 2020.0, "unknown", True, None):
+            ds = PDData(
+                {k: dict(title="Sample Title", authors=[], block="b", year=raw_year, doi="10.1234/test") for k in "ab"},
+                name="raw_year_variants",
+                mode="inference",
+            )
+            pred, _ = clusterer.predict(ds.get_blocks(), ds)
+            assert {frozenset(g) for g in pred.values()} == {frozenset({"a", "b"})}

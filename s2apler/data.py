@@ -292,7 +292,15 @@ def _surname(paper: "Paper") -> Optional[str]:
 
 
 def _year(paper: "Paper") -> int:
-    return paper.year if paper.year and 1800 <= paper.year <= 2100 else 0
+    y = paper.year
+    if y is None or isinstance(y, bool):
+        return 0
+    if not isinstance(y, int):
+        try:
+            y = int(y)
+        except (TypeError, ValueError):
+            return 0
+    return y if 1800 <= y <= 2100 else 0
 
 
 def _short_title(paper: "Paper") -> bool:
