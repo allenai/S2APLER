@@ -33,7 +33,7 @@ def _paper(
     abstract: str | None = None,
     source_uris: list[str] | None = None,
     allow_merge_distinct_ids: bool | None = None,
-    block: str = "b",
+    block: str | None = "b",
 ) -> dict:
     return {
         "title": title,
@@ -1473,3 +1473,136 @@ class TestReviewRegressionFixes:
         t2.join()
         assert results["a"] == 0.0
         assert results["b"] == 5.0
+
+    def test_batched_pdf_join_above_8_roots_still_merges_compatible_roots(self):
+        # Astra round-5 #3: when >8 titled roots share a pdf_hash with no post-cluster conflict
+        # and titled_roots[0] is disallowed from all others, b..i must still merge with each other.
+        pids = ["a", "b", "c", "d", "e", "f", "g", "h", "i"]
+        papers = {
+            pid: _paper(title=f"Unique Title {pid}", authors=[("A", "Smith")], year=2020, pdf_hash="shared_pdf")
+            for pid in pids
+        }
+        seeds = {"a": {other: "disallow" for other in pids[1:]}}
+        dataset = PDData(papers, cluster_seeds=seeds, name="batched_pdf_disallow", mode="inference")
+        clusterer = Clusterer(
+            FeaturizationInfo(),
+            _ConstantClassifier(0.9),
+            n_jobs=1,
+            use_default_constraints_as_supervision=True,
+        )
+        clusterer.set_params({"eps": 0.5})
+        pred, _ = clusterer.predict({"b": pids}, dataset)
+        assert {frozenset(g) for g in pred.values()} == {frozenset({"a"}), frozenset(pids[1:])}
+
+    def test_null_title_attachment_respects_hard_partial_supervision(self):
+        # Astra round-5 #4: null-title ID attachment must forward partial_supervision so
+        # LARGE_DISTANCE prevents a null-title record from joining a same-DOI titled cluster.
+        papers = {
+            "a": _paper(title="Valid Title", doi="10.1234/x"),
+            "b": _paper(title=None, doi="10.1234/x"),
+        }
+        dataset = PDData(papers, name="null_title_supervision", mode="inference")
+        clusterer = Clusterer(
+            FeaturizationInfo(),
+            _ConstantClassifier(0.1),
+            n_jobs=1,
+            use_default_constraints_as_supervision=True,
+        )
+        clusterer.set_params({"eps": 0.5})
+        pred, _ = clusterer.predict({"b": ["a", "b"]}, dataset, partial_supervision={("a", "b"): LARGE_DISTANCE})
+        assert {frozenset(g) for g in pred.values()} == {frozenset({"a"}), frozenset({"b"})}
+
+    def test_predict_does_not_collide_none_and_string_none_blocks(self):
+        # Distinct block keys None and "None" must neither overwrite nor merge in Clusterer.predict.
+        papers = {
+            "a": _paper(title="Alpha Paper", block=None),
+            "b": _paper(title="Beta Paper", block="None"),
+        }
+        dataset = PDData(papers, name="none_block_collision", mode="inference")
+        clusterer = Clusterer(
+            FeaturizationInfo(),
+            _ConstantClassifier(0.9),
+            n_jobs=1,
+            use_default_constraints_as_supervision=True,
+        )
+        clusterer.set_params({"eps": 0.5})
+        pred, _ = clusterer.predict(dataset.get_blocks(), dataset)
+        assert {frozenset(g) for g in pred.values()} == {frozenset({"a"}), frozenset({"b"})}
+
+    def test_timo_multiblock_seeded_preserves_container_pdf(self):
+        # Astra round-5 #1: multi-block seeded TIMO must preserve request-wide multi_doi_pdf_hashes
+        # rather than rebuilding a per-block PDData that loses cross-block DOIs.
+        from s2apler.timo.interface import Instance, Predictor, PredictorConfig
+
+        predictor = Predictor.__new__(Predictor)
+        predictor._config = PredictorConfig(n_jobs=1)
+        predictor.clusterer = Clusterer(
+            FeaturizationInfo(),
+            _ConstantClassifier(0.9),
+            n_jobs=1,
+            use_default_constraints_as_supervision=True,
+        )
+        predictor.clusterer.set_params({"eps": 0.5})
+        inst = Instance(
+            papers={
+                "a": {"sourced_paper_id": "a", "block": "A", "title": "First", "doi": "10.1234/a", "pdf_hash": "h"},
+                "b": {"sourced_paper_id": "b", "block": "A", "title": "First", "doi": "10.1234/a", "pdf_hash": "h"},
+                "c": {"sourced_paper_id": "c", "block": "A", "title": "Unrelated", "pdf_hash": "h"},
+                "d": {"sourced_paper_id": "d", "block": "B", "title": "Other", "doi": "10.1234/d", "pdf_hash": "h"},
+            },
+            cluster_seeds={"a": {"b": "require"}},
+        )
+        out = predictor.predict_one(inst).prediction
+        assert {frozenset(g) for g in out.values()} == {frozenset({"a", "b"}), frozenset({"c"}), frozenset({"d"})}
+
+    def test_timo_multiblock_seeded_does_not_drop_papers_on_none_block_collision(self):
+        # Astra round-5 #2: block=None (seeded) and block="None" (unseeded) must not collide on "None_0".
+        from s2apler.timo.interface import Instance, Predictor, PredictorConfig
+
+        predictor = Predictor.__new__(Predictor)
+        predictor._config = PredictorConfig(n_jobs=1)
+        predictor.clusterer = Clusterer(
+            FeaturizationInfo(),
+            _ConstantClassifier(0.9),
+            n_jobs=1,
+            use_default_constraints_as_supervision=True,
+        )
+        predictor.clusterer.set_params({"eps": 0.5})
+        inst = Instance(
+            papers={
+                "a": {"sourced_paper_id": "a", "block": None, "title": "Alpha"},
+                "b": {"sourced_paper_id": "b", "block": None, "title": "Alpha"},
+                "c": {"sourced_paper_id": "c", "block": "None", "title": "Beta"},
+            },
+            cluster_seeds={"a": {"b": "require"}},
+        )
+        out = predictor.predict_one(inst).prediction
+        assert {frozenset(g) for g in out.values()} == {frozenset({"a", "b"}), frozenset({"c"})}
+
+    def test_timo_multiblock_seeded_accepts_file_backed_cluster_seeds(self, tmp_path):
+        # Astra round-5 #5: Instance.cluster_seeds allows a JSON file path; multi-block TIMO must not crash.
+        import json
+        from s2apler.timo.interface import Instance, Predictor, PredictorConfig
+
+        seed_file = tmp_path / "seeds.json"
+        seed_file.write_text(json.dumps({"a": {"b": "require"}}), encoding="utf-8")
+
+        predictor = Predictor.__new__(Predictor)
+        predictor._config = PredictorConfig(n_jobs=1)
+        predictor.clusterer = Clusterer(
+            FeaturizationInfo(),
+            _ConstantClassifier(0.9),
+            n_jobs=1,
+            use_default_constraints_as_supervision=True,
+        )
+        predictor.clusterer.set_params({"eps": 0.5})
+        inst = Instance(
+            papers={
+                "a": {"sourced_paper_id": "a", "block": "x", "title": "Alpha"},
+                "b": {"sourced_paper_id": "b", "block": "x", "title": "Alpha"},
+                "c": {"sourced_paper_id": "c", "block": "y", "title": "Alpha"},
+            },
+            cluster_seeds=str(seed_file),
+        )
+        out = predictor.predict_one(inst).prediction
+        assert {frozenset(g) for g in out.values()} == {frozenset({"a", "b"}), frozenset({"c"})}

@@ -607,6 +607,21 @@ def _join_clusters_by_ids(
             elif not earlier:
                 groups_for_key[key] = [label]
 
+    def _union_compatible_roots(roots: List[int]) -> None:
+        if not partners and not require_seeds:
+            first = roots[0]
+            for root in roots[1:]:
+                union(first, root, may_join_titled=True, pdf=None)
+            return
+        reps: List[int] = [roots[0]]
+        for root in roots[1:]:
+            for idx, rep in enumerate(reps):
+                if union(rep, root, may_join_titled=True, pdf=None):
+                    reps[idx] = find(rep)
+                    break
+            else:
+                reps.append(root)
+
     # Resolve pdf_hash bridges per hash. Deduplicating to current roots avoids rescanning
     # repeated papers in the same cluster, and batching large fragmented root sets (> 8)
     # through one vectorized _cluster_conflict_mask avoids O(R^2) Python loops and caches.
@@ -614,7 +629,9 @@ def _join_clusters_by_ids(
         titled_roots = list(dict.fromkeys(find(lbl) for lbl, is_titled in entries if is_titled))
         null_labels = [lbl for lbl, is_titled in entries if not is_titled]
         if join_titled and len(titled_roots) >= 2:
-            if not group_indices or len(titled_roots) <= 8:
+            if not group_indices:
+                _union_compatible_roots(titled_roots)
+            elif len(titled_roots) <= 8:
                 for i_pos in range(len(titled_roots)):
                     for j_pos in range(i_pos + 1, len(titled_roots)):
                         union(titled_roots[i_pos], titled_roots[j_pos], may_join_titled=True, pdf=pdf_hash)
@@ -629,8 +646,7 @@ def _join_clusters_by_ids(
                     root_of_pos_list.extend([r_idx] * len(group_pids))
                 masked = _cluster_conflict_mask(all_pids, dataset, {}, ignore_cluster_seeds=ignore_cluster_seeds)
                 if masked is None:
-                    for root in titled_roots[1:]:
-                        union(titled_roots[0], root, may_join_titled=True, pdf=None)
+                    _union_compatible_roots(titled_roots)
                 else:
                     i_sub, j_sub, conflict_mask = masked
                     root_of_pos = np.asarray(root_of_pos_list, dtype=np.int32)
@@ -638,8 +654,7 @@ def _join_clusters_by_ids(
                     cj = root_of_pos[j_sub[conflict_mask]]
                     diff_r = ci != cj
                     if not diff_r.any():
-                        for root in titled_roots[1:]:
-                            union(titled_roots[0], root, may_join_titled=True, pdf=None)
+                        _union_compatible_roots(titled_roots)
                     else:
                         blocked_pdfs.add(pdf_hash)
                         root_conflict = np.zeros((r_count, r_count), dtype=bool)
@@ -1857,10 +1872,21 @@ class Clusterer:
                     first_null_label=next_label,
                     join_titled=False,
                     dont_merge_cluster_seeds=self.dont_merge_cluster_seeds,
+                    ignore_cluster_seeds=incremental_dont_use_cluster_seeds,
+                    partial_supervision=partial_supervision,
                 )
 
+            block_clusters: Dict[int, List[str]] = defaultdict(list)
             for paper_id, label in zip(paper_ids_for_block, labels):
-                pred_clusters[str(block_key) + "_" + str(label)].append(paper_id)
+                block_clusters[label].append(paper_id)
+            for label, pids in block_clusters.items():
+                key = f"{block_key}_{label}"
+                if key in pred_clusters:
+                    suffix = 1
+                    while f"{key}_{suffix}" in pred_clusters:
+                        suffix += 1
+                    key = f"{key}_{suffix}"
+                pred_clusters[key] = pids
 
         return dict(pred_clusters), dists
 

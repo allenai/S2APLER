@@ -1,5 +1,6 @@
 from typing import Optional, Union, Dict, List, Any, Tuple, Set, NamedTuple
 
+import copy
 import random
 import re
 import urllib.parse
@@ -969,6 +970,28 @@ class PDData:
                     self.multi_doi_pdf_hashes.add(pdf)
         self.running_headers = _running_headers(self.papers, self.multi_doi_pdf_hashes)
         self.correction_notices = self.get_correction_notices()
+
+    def subset_for_seeds(self, paper_ids: Set[str]) -> "PDData":
+        """Shallow view sharing preprocessed papers and dataset-wide hygiene sets, scoped to paper_ids' seeds."""
+        sub = copy.copy(self)
+        cid_map: Dict[int, int] = {}
+        scoped_require: Dict[str, int] = {}
+        for pid, cid in self.cluster_seeds_require.items():
+            if pid in paper_ids:
+                new_cid = cid_map.get(cid)
+                if new_cid is None:
+                    new_cid = len(cid_map)
+                    cid_map[cid] = new_cid
+                scoped_require[pid] = new_cid
+        sub.cluster_seeds_require = scoped_require
+        sub.max_seed_cluster_id = len(cid_map)
+        sub.cluster_seeds_disallow = {
+            (a, b) for a, b in self.cluster_seeds_disallow if a in paper_ids and b in paper_ids
+        }
+        sub.__dict__.pop("_disallow_partners_cache", None)
+        if self.altered_cluster_papers is not None:
+            sub.altered_cluster_papers = [pid for pid in self.altered_cluster_papers if pid in scoped_require]
+        return sub
 
     def has_post_cluster_conflict(self, paper_id_1: str, paper_id_2: str) -> bool:
         """True when two records have a high-confidence post-clustering conflict."""
