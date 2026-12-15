@@ -18,6 +18,7 @@ from s2apler.text import (
     TEXT_FUNCTIONS,
     name_text_features,
     year_similarity,
+    PDF_SOURCES,
     PUBLISHER_SOURCES,
     NUMERALS,
     NUMERAL_PRECEDING_WORDS,
@@ -28,8 +29,6 @@ from s2apler.text import (
 logger = logging.getLogger("s2apler")
 
 FeaturesAndLabels = Tuple[np.ndarray, np.ndarray]
-
-PDF_SOURCES = {"MergedPDFExtraction", "ScienceParseMerged", "ScienceParsePlus", "Grobid"}
 
 
 class FeaturizationInfo:
@@ -158,11 +157,12 @@ def _set_global_dataset(papers: Dict[str, Any]):
     global_dataset = {paper_id: with_counters(paper) for paper_id, paper in papers.items()}
 
 
-def _single_pair_featurize(work_input: Tuple[str, str], index: int = -1) -> Tuple[List[Union[int, float]], int]:
+def _single_pair_featurize(
+    work_input: Tuple[str, str], index: int = -1, papers: Optional[Dict[str, Any]] = None
+) -> Tuple[List[Union[int, float]], int]:
     """
-    Creates the features array for a single paper pair
-    NOTE: This function reads papers from a module global. Call it through many_pairs_featurize with
-    backend="python", or set the global with _set_global_dataset first.
+    Creates the features array for a single paper pair.
+    Pass `papers` explicitly for thread safety; when omitted, falls back to `global_dataset`.
 
     Parameters
     ----------
@@ -170,20 +170,22 @@ def _single_pair_featurize(work_input: Tuple[str, str], index: int = -1) -> Tupl
         pair of paper ids
     index: int
         the index of the pair in the list of all pairs, passed through
+    papers: Optional[Dict[str, Any]]
+        prepared papers dictionary (with counters built); falls back to module global if None
 
     Returns
     -------
     Tuple: tuple of the features array, and the index, which is simply passed through
     """
-    global global_dataset
+    dataset_papers = global_dataset if papers is None else papers
 
     features = []
 
     paper_id_1 = work_input[0]
     paper_id_2 = work_input[1]
 
-    paper_1 = global_dataset[str(paper_id_1)]
-    paper_2 = global_dataset[str(paper_id_2)]
+    paper_1 = dataset_papers[str(paper_id_1)]
+    paper_2 = dataset_papers[str(paper_id_2)]
 
     # author-related features
     features.extend(
@@ -478,10 +480,9 @@ def many_pairs_featurize(
         features[work_indices, :] = rust_pair_features(dataset.papers, work_pairs, n_jobs)
     elif work_pairs:
         logger.debug(f"Featurizing {len(work_pairs)} pairs in Python")
-        # Only this path reads the global, so the Rust path never keeps old papers alive.
-        _set_global_dataset(dataset.papers)
+        prepared = {paper_id: with_counters(paper) for paper_id, paper in dataset.papers.items()}
         for pair, index in tqdm(zip(work_pairs, work_indices), total=len(work_pairs), desc="Doing work"):
-            features[index, :] = _single_pair_featurize(pair)[0]
+            features[index, :] = _single_pair_featurize(pair, papers=prepared)[0]
 
     features = features[:, featurizer_info.indices_to_use]
     features[np.isnan(features)] = nan_value

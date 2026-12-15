@@ -87,6 +87,20 @@ PUBLISHER_SOURCES = {
     #  "WoltersKluwer", # untrustworthy or something?
 }
 
+_PUBLISHER_SOURCE_KEYS = {source.casefold() for source in PUBLISHER_SOURCES} | {"scielo"}
+PDF_SOURCES = {"MergedPDFExtraction", "ScienceParseMerged", "ScienceParsePlus", "Grobid"}
+
+
+def source_key(source: Optional[str]) -> str:
+    """Normalize a source name for publisher comparisons, stripping any Dynamic: prefix."""
+    return (source or "").strip().casefold().removeprefix("dynamic:").strip()
+
+
+def is_publisher(source: Optional[str]) -> bool:
+    """Return True if source (case-insensitively, ignoring a Dynamic: prefix) is in PUBLISHER_SOURCES."""
+    return source_key(source) in _PUBLISHER_SOURCE_KEYS
+
+
 WORD_REPLACEMENTS = {
     "the": "",
     "a": "",

@@ -102,8 +102,9 @@ def test_rejects_non_positive_thread_counts(classifier, num_threads):
 
 @pytest.mark.skipif(not os.path.exists(PROD_MODEL), reason="needs the tracked production model")
 def test_matches_lightgbm_on_the_production_model():
-    with open(PROD_MODEL, "rb") as f:
-        production = pickle.load(f)["clusterer"].classifier
+    from s2apler.model import load_clusterer
+
+    production = load_clusterer(PROD_MODEL).classifier
     native = NativeLightGBMClassifier.from_lgbm(production, num_threads=4)
     rows = edge_rows(production, 18, seed=5)
     assert np.array_equal(native.predict_proba(rows), production.predict_proba(rows))

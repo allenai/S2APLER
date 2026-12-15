@@ -6,11 +6,11 @@ You must provide a wrapper around your model, as well
 as a definition of the objects it expects, and those it returns.
 """
 
-import pickle
 from os.path import join
 from typing import Optional, List, Dict, Union
 from pydantic import BaseModel, BaseSettings, Field, validator
 from s2apler.data import PDData, _clean_source_uris
+from s2apler.model import load_clusterer
 from s2apler.native_scorer import _preload_s2and_on_main_thread
 
 _preload_s2and_on_main_thread()
@@ -39,6 +39,7 @@ class Paper(BaseModel):
     source: Optional[str] = Field(required=False)
     block: Optional[str] = Field(required=False)
     source_uris: Optional[List[str]] = Field(default=None)
+    allow_merge_distinct_ids: Optional[bool] = Field(default=None)
 
     @validator("source_uris", pre=True)
     def _validate_source_uris(cls, value: object) -> object:
@@ -136,8 +137,7 @@ class Predictor:
         model ready for inference. This operation is performed only once
         during the application life-cycle.
         """
-        with open(join(self._artifacts_dir, "prod_model.pickle"), "rb") as f:
-            self.clusterer = pickle.load(f)["clusterer"]
+        self.clusterer = load_clusterer(join(self._artifacts_dir, "prod_model.pickle"))
         if self._config.eps is not None:
             self.clusterer.set_params({"eps": self._config.eps})
         self.clusterer.use_default_constraints_as_supervision = self._config.use_default_constraints_as_supervision
@@ -152,20 +152,90 @@ class Predictor:
         Should produce a single Prediction for the provided Instance.
         Leverage your underlying model to perform this inference.
         """
+        raw = instance.dict()
         dataset = PDData(
-            instance.dict()["papers"],
-            cluster_seeds=instance.dict()["cluster_seeds"],
+            dict(raw["papers"]),
+            cluster_seeds=raw["cluster_seeds"],
             name="test_dataset",
             mode="inference",
             n_jobs=self._config.n_jobs,
         )
+        blocks = dataset.get_blocks()
         # Incremental mode extends the clusters that "require" seeds define; without any, it
         # returned no clusters at all. Seeds that only disallow pairs keep the normal path, which
-        # applies them as constraints.
-        if dataset.cluster_seeds_require:
-            out = self.clusterer.predict_incremental(dataset.papers, dataset)
+        # applies them as constraints. Multi-block seeded requests are partitioned per block so
+        # single-block predict_incremental never merges across block boundaries.
+        if any(pid in dataset.papers for pid in dataset.cluster_seeds_require):
+            if len(blocks) <= 1:
+                out = self.clusterer.predict_incremental(list(dataset.papers), dataset)
+            else:
+                # Partition by block so intra-block seeds never merge across unrelated blocks;
+                # if an explicit require seed connects two blocks, keep those linked blocks together.
+                block_parent: Dict[str, str] = {bk: bk for bk in blocks}
+
+                def _bfind(bk: str) -> str:
+                    while block_parent[bk] != bk:
+                        block_parent[bk] = block_parent[block_parent[bk]]
+                        bk = block_parent[bk]
+                    return bk
+
+                seed_to_blocks: Dict[int, List[str]] = {}
+                for pid, cid in dataset.cluster_seeds_require.items():
+                    if pid in dataset.paper_to_block:
+                        bk = dataset.paper_to_block[pid]
+                        if bk in block_parent:
+                            seed_to_blocks.setdefault(cid, []).append(bk)
+                for bks in seed_to_blocks.values():
+                    r0 = _bfind(bks[0])
+                    for other_bk in bks[1:]:
+                        r1 = _bfind(other_bk)
+                        if r1 != r0:
+                            block_parent[r1] = r0
+
+                grouped_blocks: Dict[str, List[str]] = {}
+                for bk in blocks:
+                    grouped_blocks.setdefault(_bfind(bk), []).append(bk)
+
+                out = {}
+
+                def _put_cluster(key: str, pids: List[str]) -> None:
+                    if key in out:
+                        suffix = 1
+                        while f"{key}_{suffix}" in out:
+                            suffix += 1
+                        key = f"{key}_{suffix}"
+                    out[key] = pids
+
+                require_order = {pid: idx for idx, pid in enumerate(dataset.cluster_seeds_require)}
+                disallow_partners = dataset._disallow_partners() if dataset.cluster_seeds_disallow else {}
+                altered_order = (
+                    {pid: idx for idx, pid in enumerate(dataset.altered_cluster_papers)}
+                    if dataset.altered_cluster_papers
+                    else None
+                )
+                unseeded_blocks: Dict[str, List[str]] = {}
+                for group_root, bks in grouped_blocks.items():
+                    group_pids = [pid for bk in bks for pid in blocks[bk]]
+                    if not any(pid in dataset.cluster_seeds_require for pid in group_pids):
+                        for bk in bks:
+                            unseeded_blocks[bk] = blocks[bk]
+                        continue
+                    # Shallow-slice the already-built dataset so request-wide container PDFs,
+                    # poison-DOI filtering, running headers, and file-backed seeds stay intact.
+                    group_ds = dataset.subset_for_seeds(
+                        group_pids,
+                        require_order=require_order,
+                        disallow_partners=disallow_partners,
+                        altered_order=altered_order,
+                    )
+                    group_out = self.clusterer.predict_incremental(group_pids, group_ds)
+                    for cid, pids in group_out.items():
+                        _put_cluster(f"{group_root}_{cid}", pids)
+                if unseeded_blocks:
+                    for cid, pids in self.clusterer.predict(unseeded_blocks, dataset)[0].items():
+                        _put_cluster(cid, pids)
         else:
-            out = self.clusterer.predict(dataset.get_blocks(), dataset)[0]
+            out = self.clusterer.predict(blocks, dataset)[0]
         return Prediction(prediction=out)
 
     def predict_batch(self, instances: List[Instance]) -> List[Prediction]:

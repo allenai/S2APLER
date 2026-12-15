@@ -1,5 +1,6 @@
-from typing import Optional, Union, Dict, List, Any, Tuple, Set, NamedTuple
+from typing import Optional, Union, Dict, List, Any, Tuple, Set, NamedTuple, Collection
 
+import copy
 import random
 import re
 import urllib.parse
@@ -29,7 +30,10 @@ from s2apler.text import (
     normalize_venue_name,
     NAME_PREFIXES,
     A_THROUGH_Z,
+    PDF_SOURCES,
     PUBLISHER_SOURCES,
+    is_publisher,
+    source_key,
     is_correction_notice,
     marks_notice_identifiers,
 )
@@ -79,6 +83,7 @@ class Paper(NamedTuple):
     venue_ngram_text: Optional[str] = None
     coauthor_ngram_text: Optional[str] = None
     arxiv_id: Optional[str] = None
+    allow_merge_distinct_ids: Optional[bool] = None
 
 
 # Resolver URLs, with or without scheme or host prefix: https://doi.org/, http://dx.doi.org/, doi.org/.
@@ -151,6 +156,397 @@ def condensed_offsets(i: np.ndarray, j: np.ndarray, n: int) -> np.ndarray:
 
 RE_ARXIV_DOI = re.compile(r"^10\.48550/arxiv\.(.+)$", re.IGNORECASE)
 RE_ARXIV_VERSION = re.compile(r"v\d+$", re.IGNORECASE)
+
+# DOI suffixes are opaque: short suffixes, extra slashes, SICI punctuation and percent
+# escapes all occur in real identifiers. Reject only clear non-work/corrupted strings.
+_DOI_SHAPE = re.compile(r"(10\.[0-9]+(?:\.[0-9]+)*)/([^\s\x00-\x1f\x7f]+)")
+_DOI_TEMPLATE = re.compile(r"%(?:p|x|s|j)\b|\{\{[^{}]+\}\}|^(?:x{4,}|<doi>|<suffix>)$")
+_DOI_LIST = re.compile(r"[\s,;|](?:https?://(?:dx\.)?doi\.org/|doi:)?10\.[0-9]{4,9}/")
+_SHORT_DOI = re.compile(r"10\.[0-9]{4,9}/[a-z]{1,4}")
+
+# Exempt preprints from post-clustering distinct-DOI conflict splitting only.
+_PREPRINT_DOI = re.compile(
+    r"10\.(?:1101/|64898/|48550/arxiv\.|20944/preprints|2139/ssrn|21203/rs\.|22541/au\.|"
+    r"26434/chemrxiv|36227/techrxiv|1590/scielopreprints|7287/peerj\.preprints|2196/preprints|"
+    r"33774/|31223/|[0-9]+/(?:osf\.io/|preprints?[./]))"
+)
+_HEADER_STOPWORDS = {"a", "the", "of", "in", "and", "for", "on"}
+_WORD_RE = re.compile(r"[^\W_]{2,}", re.UNICODE)
+_TITLE_STOPWORDS = {
+    "a",
+    "an",
+    "the",
+    "of",
+    "in",
+    "on",
+    "for",
+    "and",
+    "to",
+    "with",
+    "by",
+    "from",
+    "at",
+    "is",
+    "are",
+    "de",
+    "la",
+    "el",
+    "en",
+    "et",
+    "du",
+    "le",
+    "les",
+    "des",
+    "und",
+    "der",
+    "die",
+    "das",
+    "di",
+    "da",
+}
+_BOILERPLATE_EXACT = {
+    "front matter",
+    "frontmatter",
+    "back matter",
+    "backmatter",
+    "table of contents",
+    "contents",
+    "issue information",
+    "cover image",
+    "cover picture",
+    "inside cover",
+    "front cover",
+    "back cover",
+    "author index",
+    "subject index",
+    "keyword index",
+    "title index",
+    "advertising index",
+    "advertisers index",
+    "index",
+    "editorial board",
+    "masthead",
+    "list of contributors",
+    "contributors",
+    "title page",
+    "not available",
+    "no title",
+    "untitled",
+    "book reviews",
+    "book review",
+    "books received",
+    "notes and news",
+    "announcements",
+    "correspondence",
+    "letters to the editor",
+    "letter to the editor",
+    "oral abstracts",
+    "poster abstracts",
+    "research abstracts",
+    "poster presentation",
+    "poster presentations",
+    "oral presentation",
+    "oral presentations",
+    "abstracts",
+    "acknowledgments",
+    "acknowledgements",
+    "reviewer acknowledgments",
+    "list of reviewers",
+}
+_BOILERPLATE_PREFIXES = (
+    "approved for public release",
+    "distribution unlimited",
+    "distribution statement",
+    "this document is discoverable and free to research",
+    "issue information ",
+    "correspondence to author",
+    "correspondence email",
+)
+
+
+def _work_doi(doi: Optional[str]) -> Optional[str]:
+    """Keep only normalized DOIs usable as work identifiers."""
+    if not doi:
+        return None
+    match = _DOI_SHAPE.fullmatch(doi)
+    if not match:
+        return None
+    prefix, suffix = match.groups()
+    if prefix == "10.13039" or suffix == prefix or suffix.startswith(prefix + "/"):
+        return None
+    if _DOI_TEMPLATE.search(suffix) or _DOI_LIST.search(suffix):
+        return None
+    return doi
+
+
+def _doi_suffix(paper: "Paper") -> Optional[str]:
+    """Identify published works conservatively across publisher transfers and twin editions."""
+    if not paper.doi or _PREPRINT_DOI.match(paper.doi):
+        return None
+    return paper.doi.partition("/")[2].replace("ange.", "anie.")
+
+
+def _surname(paper: "Paper") -> Optional[str]:
+    return (paper.authors[0].author_info_last_normalized or None) if paper.authors else None
+
+
+def _year(paper: "Paper") -> int:
+    y = paper.year
+    if y is None or isinstance(y, bool):
+        return 0
+    if not isinstance(y, int):
+        try:
+            y = int(y)
+        except (TypeError, ValueError, OverflowError):
+            return 0
+    return y if 1800 <= y <= 2100 else 0
+
+
+def _short_title(paper: "Paper") -> bool:
+    return bool(paper.title) and len(paper.title.split()) <= 4
+
+
+def _same_long_abstract(p1: "Paper", p2: "Paper") -> bool:
+    """True when two records carry substantially identical long normalized abstracts."""
+    a, b = p1.abstract_ngram_text, p2.abstract_ngram_text
+    if not a or not b or len(a) < 200 or len(b) < 200:
+        return False
+    if a[:200] == b[:200]:
+        return True
+    wa, wb = set(a.split()), set(b.split())
+    if len(wa) < 25 or len(wb) < 25:
+        return False
+    if min(len(wa), len(wb)) / max(len(wa), len(wb)) < 0.85:
+        return False
+    return len(wa & wb) / len(wa | wb) >= 0.85
+
+
+def _shares_direct_work_id(p1: "Paper", p2: "Paper") -> bool:
+    """True when two records share a direct work identifier (DOI, PMID, or arXiv ID)."""
+    return bool(
+        (p1.doi and p1.doi == p2.doi)
+        or (p1.pmid and p1.pmid == p2.pmid)
+        or (p1.arxiv_id and p1.arxiv_id == p2.arxiv_id)
+    )
+
+
+def _shares_uri_title_link(p1: "Paper", p2: "Paper") -> bool:
+    """True when two records qualify for the URL+title hard-merge rule (allenai/scholar#41863)."""
+    return bool(
+        p1.title
+        and p1.title == p2.title
+        and p1.source_uris
+        and p2.source_uris
+        and not set(p1.source_uris).isdisjoint(p2.source_uris)
+        and not _strong_signals_disagree(p1, p2)
+    )
+
+
+def _shares_work_evidence(p1: "Paper", p2: "Paper") -> bool:
+    """True when strong positive identity evidence connects two records of the same work."""
+    if _shares_direct_work_id(p1, p2):
+        return True
+    if p1.source_uris and p2.source_uris and not set(p1.source_uris).isdisjoint(p2.source_uris):
+        return True
+    return _same_long_abstract(p1, p2)
+
+
+def _is_strict_publisher(paper: "Paper") -> bool:
+    """Honor explicit per-record merge policy when supplied, else fall back to is_publisher()."""
+    if paper.allow_merge_distinct_ids is not None:
+        return not paper.allow_merge_distinct_ids
+    return is_publisher(paper.source)
+
+
+def _is_boilerplate_title(title: Optional[str]) -> bool:
+    """True for generic front-matter, section, or distribution-notice titles."""
+    if not title:
+        return False
+    norm = " ".join(title.lower().split())
+    if norm in _BOILERPLATE_EXACT:
+        return True
+    if norm.startswith("book reviews ") and len(norm.split()) <= 6:
+        return True
+    return norm.startswith(_BOILERPLATE_PREFIXES)
+
+
+def _publisher_conflict(p1: "Paper", p2: "Paper") -> bool:
+    """Same strict publisher (case-insensitive / Dynamic:-normalized / explicit policy) with distinct source IDs."""
+    key = source_key(p1.source)
+    if not key or key != source_key(p2.source):
+        return False
+    if p1.allow_merge_distinct_ids is True or p2.allow_merge_distinct_ids is True:
+        return False
+    if not (_is_strict_publisher(p1) or _is_strict_publisher(p2)):
+        return False
+    sid1 = p1.source_id.strip() if isinstance(p1.source_id, str) else ""
+    sid2 = p2.source_id.strip() if isinstance(p2.source_id, str) else ""
+    if not sid1 or not sid2 or sid1 == sid2:
+        return False
+    if _shares_work_evidence(p1, p2):
+        return False
+    # Protect duplicate ingestion / publisher transfer / sister-journal republication of the same work.
+    if p1.title and p1.title == p2.title:
+        s1 = _surname(p1)
+        if s1 and s1 == _surname(p2):
+            gap = abs(_year(p1) - _year(p2)) if _year(p1) and _year(p2) else 0
+            if not _short_title(p1) or gap < 3:
+                return False
+    return True
+
+
+def _corroborated_id_disagreement(p1: "Paper", p2: "Paper") -> bool:
+    """Shared corroboration check for distinct published DOIs or distinct PMIDs."""
+    first, second = _surname(p1), _surname(p2)
+    different = bool(first and second and first != second)
+    gap = abs(_year(p1) - _year(p2)) if _year(p1) and _year(p2) else 0
+    brief = _short_title(p1) and _short_title(p2)
+    return (different and (brief or gap >= 3)) or (brief and gap >= 5 and not (first and second))
+
+
+def _doi_conflict(p1: "Paper", p2: "Paper") -> bool:
+    """Distinct published DOI suffixes corroborated by author/year/short-title disagreement."""
+    left, right = _doi_suffix(p1), _doi_suffix(p2)
+    if not left or not right or left == right:
+        return False
+    if not _corroborated_id_disagreement(p1, p2):
+        return False
+    return not _shares_work_evidence(p1, p2)
+
+
+def _pmid_conflict(p1: "Paper", p2: "Paper") -> bool:
+    """Distinct PMIDs corroborated by author/year/short-title disagreement (when no shared work evidence)."""
+    if not p1.pmid or not p2.pmid or p1.pmid == p2.pmid:
+        return False
+    if not _corroborated_id_disagreement(p1, p2):
+        return False
+    return not _shares_work_evidence(p1, p2)
+
+
+def _boilerplate_conflict(p1: "Paper", p2: "Paper", containers: Set[str]) -> bool:
+    """Generic boilerplate/front-matter titles should not merge across distinct authors, years, IDs, or PDFs."""
+    if not (_is_boilerplate_title(p1.title) and _is_boilerplate_title(p2.title)):
+        return False
+    if p1.pdf_hash and p1.pdf_hash == p2.pdf_hash and p1.pdf_hash not in containers:
+        return False
+    s1, s2 = _surname(p1), _surname(p2)
+    y1, y2 = _year(p1), _year(p2)
+    d1, d2 = _doi_suffix(p1), _doi_suffix(p2)
+    disagrees = (
+        bool(s1 and s2 and s1 != s2)
+        or bool(y1 and y2 and abs(y1 - y2) >= 2)
+        or bool(d1 and d2 and d1 != d2)
+        or bool(p1.pmid and p2.pmid and p1.pmid != p2.pmid)
+        or bool(p1.pdf_hash and p2.pdf_hash and p1.pdf_hash != p2.pdf_hash and not (s1 and s1 == s2))
+    )
+    if not disagrees:
+        return False
+    return not _shares_work_evidence(p1, p2)
+
+
+def _has_unrelated_works(recs: List["Paper"], min_count: int = 3) -> bool:
+    """True when records span >= min_count distinct first authors with essentially disjoint titles."""
+    chosen_surnames: Set[str] = set()
+    chosen_tokens: List[Set[str]] = []
+    # Sort by sourced_paper_id so greedy selection is independent of input dict order.
+    for p in sorted(recs, key=lambda rec: rec.sourced_paper_id):
+        if not p.title:
+            continue
+        surname = _surname(p)
+        if not surname or surname in chosen_surnames:
+            continue
+        tokens = {w for w in _WORD_RE.findall(p.title.lower()) if w not in _TITLE_STOPWORDS and not w.isdigit()}
+        if not tokens:
+            continue
+        # Require near-zero word overlap with every previously selected work (tolerating a single shared prefix tag
+        # on long titles, e.g. archive markers, while keeping any real duplicate/subtitle pair well above 0.10).
+        if all(
+            (
+                tokens.isdisjoint(prev)
+                if min(len(tokens), len(prev)) <= 4
+                else len(tokens & prev) / len(tokens | prev) <= 0.15
+            )
+            for prev in chosen_tokens
+        ):
+            chosen_surnames.add(surname)
+            chosen_tokens.append(tokens)
+            if len(chosen_tokens) >= min_count:
+                return True
+    return False
+
+
+def _filter_poison_dois(
+    papers: Dict[str, "Paper"],
+    rejected_by_pdf: Optional[Dict[str, Set[str]]] = None,
+    explicit_arxiv_ids: Optional[Dict[str, Any]] = None,
+) -> None:
+    """Drop DOIs reused across unrelated works in one block (short journal codes or contaminated issue DOIs)."""
+    groups: Dict[Tuple[Any, str], List[str]] = defaultdict(list)
+    for pid, paper in papers.items():
+        if paper.doi:
+            groups[paper.block, paper.doi].append(pid)
+    for (_, doi), ids in groups.items():
+        if len(ids) < 3:
+            continue
+        recs = [papers[i] for i in ids]
+        is_poison = False
+        if _SHORT_DOI.fullmatch(doi):
+            evidence = [p for p in recs if p.title and _surname(p)]
+            is_poison = len({_surname(p) for p in evidence}) >= 3 and len({p.title for p in evidence}) >= 3
+        else:
+            is_poison = _has_unrelated_works(recs, min_count=3)
+        if is_poison:
+            doi_arxiv = extract_arxiv_id(None, None, doi, None)
+            for pid in ids:
+                paper = papers[pid]
+                if rejected_by_pdf is not None and paper.pdf_hash:
+                    rejected_by_pdf[paper.pdf_hash].add(doi)
+                new_arxiv = paper.arxiv_id
+                if doi_arxiv is not None and paper.arxiv_id == doi_arxiv:
+                    explicit = explicit_arxiv_ids.get(pid) if explicit_arxiv_ids else None
+                    new_arxiv = extract_arxiv_id(paper.source, paper.source_id, None, explicit)
+                papers[pid] = paper._replace(doi=None, arxiv_id=new_arxiv)
+
+
+def _running_headers(papers: Dict[str, "Paper"], containers: Set[str]) -> Set[str]:
+    """Find repeated PDF-extraction titles contradicted by distinct article titles on different PDFs."""
+    by_hash: Dict[Tuple[Any, str], Set[str]] = defaultdict(set)
+    extracts: Dict[Tuple[Any, str], List[str]] = defaultdict(list)
+    for pid, paper in papers.items():
+        if not paper.title or not paper.pdf_hash or paper.pdf_hash in containers:
+            continue
+        by_hash[paper.block, paper.pdf_hash].add(paper.title)
+        if paper.source in PDF_SOURCES:
+            extracts[paper.block, paper.title].append(pid)
+    headers: Set[str] = set()
+    for (block, title), ids in extracts.items():
+        if len(ids) < 2:
+            continue
+        unique_hashes = {pdf_hash for i in ids if (pdf_hash := papers[i].pdf_hash)}
+        if len(unique_hashes) < 2:
+            continue
+        tokens = set(title.split()) - _HEADER_STOPWORDS
+        conflict_hashes: Set[str] = set()
+        conflict_titles: Set[str] = set()
+        for pdf_hash in unique_hashes:
+            for other in by_hash[block, pdf_hash]:
+                if tokens.isdisjoint(other.split()):
+                    conflict_hashes.add(pdf_hash)
+                    conflict_titles.add(other)
+                    if len(conflict_titles) >= 2:
+                        break
+            if len(conflict_hashes) >= 2 and len(conflict_titles) >= 2:
+                headers.update(ids)
+                break
+    if not headers:
+        return headers
+    # Separate downloads of one work can differ in hash and parsed authors; keep copies sharing a long abstract.
+    copies: Dict[Tuple[Any, str], Set[str]] = defaultdict(set)
+    for paper in papers.values():
+        abstract = paper.abstract_ngram_text
+        if paper.source in PDF_SOURCES and paper.pdf_hash and abstract and len(abstract) >= 200:
+            copies[paper.block, abstract[:200]].add(paper.pdf_hash)
+    return {pid for pid in headers if len(copies[papers[pid].block, (papers[pid].abstract_ngram_text or "")[:200]]) < 2}
 
 
 def _normalize_arxiv_id(arxiv_id: Any) -> Optional[str]:
@@ -251,10 +647,20 @@ def _row_matches(left: np.ndarray, right: np.ndarray, groups: Dict[int, List[np.
 class _BlockConstraints:
     """Encode paper attributes once and apply get_constraint in reverse priority order."""
 
-    def __init__(self, dataset: "PDData", paper_ids: List[str], *, indexed: bool = True):
+    def __init__(
+        self,
+        dataset: "PDData",
+        paper_ids: List[str],
+        *,
+        indexed: bool = True,
+        disallow_partners: Optional[Dict[str, Set[str]]] = None,
+    ):
         papers = [dataset.papers[str(paper_id)] for paper_id in paper_ids]
         self.source = _codes([paper.source for paper in papers])
-        self.publisher = np.array([paper.source in PUBLISHER_SOURCES for paper in papers], dtype=bool)
+        self.publisher = np.array(
+            [paper.source in PUBLISHER_SOURCES and paper.allow_merge_distinct_ids is not True for paper in papers],
+            dtype=bool,
+        )
         self.source_id = _codes([paper.source_id for paper in papers])
         self.notice = np.array([paper_id in dataset.correction_notices for paper_id in paper_ids], dtype=bool)
         self.doi = _codes([paper.doi for paper in papers])
@@ -271,7 +677,7 @@ class _BlockConstraints:
         self.disallowed: Dict[int, List[np.ndarray]] = {}
         if indexed and dataset.cluster_seeds_disallow:
             positions = {paper_id: index for index, paper_id in enumerate(paper_ids)}
-            partners = dataset._disallow_partners()
+            partners = disallow_partners if disallow_partners is not None else dataset._disallow_partners()
             for paper_id, index in positions.items():
                 others = sorted(positions[other] for other in partners.get(paper_id, ()) if other in positions)
                 if others:
@@ -301,6 +707,7 @@ class _BlockConstraints:
                 & (self.source_id[right] >= 0)
                 & (self.source[left] == self.source[right])
                 & self.publisher[left]
+                & self.publisher[right]
                 & (self.source_id[left] != self.source_id[right])
             )
             values[same] = CLUSTER_SEEDS_LOOKUP["disallow"]
@@ -388,10 +795,20 @@ class PDData:
     ):
         logger.debug("loading papers")
         self.papers = self.maybe_load_json(papers)
+        rejected_by_pdf: Dict[str, Set[str]] = defaultdict(set)
+        explicit_arxiv_ids: Dict[str, Any] = {}
 
         # convert dictionary to namedtuples for memory reduction
         for sourced_paper_id, paper in self.papers.items():
             sourced_paper_id = str(sourced_paper_id)
+            normalized_doi = normalize_doi(paper.get("doi", None))
+            doi = _work_doi(normalized_doi)
+            pdf_hash = _blank_to_none(paper.get("pdf_hash", None))
+            if pdf_hash and normalized_doi and doi is None:
+                rejected_by_pdf[pdf_hash].add(normalized_doi)
+            raw_arxiv_id = paper.get("arxiv_id", None)
+            if raw_arxiv_id is not None:
+                explicit_arxiv_ids[sourced_paper_id] = raw_arxiv_id
             self.papers[sourced_paper_id] = Paper(
                 title=paper.get("title", ""),
                 abstract=paper.get("abstract", None),
@@ -414,7 +831,7 @@ class PDData:
                         author_info_full_name=None,
                         author_info_first_letters=None,
                     )
-                    for author in paper["authors"]
+                    for author in (paper.get("authors") or [])
                 ],
                 venue=paper.get("venue", None),
                 journal_name=paper.get("journal_name", None),
@@ -422,11 +839,11 @@ class PDData:
                 author_info_coauthor_n_grams=None,
                 year=paper.get("year", None),
                 sourced_paper_id=sourced_paper_id,
-                doi=normalize_doi(paper.get("doi", None)),
+                doi=doi,
                 pmid=_blank_to_none(paper.get("pmid", None)),
                 source=paper.get("source", None),
                 source_id=paper.get("source_id", None),
-                pdf_hash=_blank_to_none(paper.get("pdf_hash", None)),
+                pdf_hash=pdf_hash,
                 block=paper.get("block", None),
                 corpus_paper_id=paper.get("corpus_paper_id", None),
                 source_uris=_clean_source_uris(paper.get("source_uris", None)),
@@ -434,8 +851,13 @@ class PDData:
                     paper.get("source", None),
                     paper.get("source_id", None),
                     # The normalized DOI, so a resolver URL for the arXiv DOI still yields the id.
-                    normalize_doi(paper.get("doi", None)),
+                    doi,
                     paper.get("arxiv_id", None),
+                ),
+                allow_merge_distinct_ids=(
+                    paper.get("allow_merge_distinct_ids")
+                    if isinstance(paper.get("allow_merge_distinct_ids"), bool)
+                    else None
                 ),
             )
         logger.debug("loaded papers")
@@ -451,19 +873,37 @@ class PDData:
         self.cluster_seeds_require = {}
         self.max_seed_cluster_id = None
         if cluster_seeds_dict is not None:
-            cluster_num = 0
+            require_parent: Dict[str, str] = {}
+            require_order: List[str] = []
+
+            def _req_find(pid: str) -> str:
+                while require_parent[pid] != pid:
+                    require_parent[pid] = require_parent[require_parent[pid]]
+                    pid = require_parent[pid]
+                return pid
+
             for paper_id_a, values in cluster_seeds_dict.items():
-                root_added = False
                 for paper_id_b, constraint_string in values.items():
                     if constraint_string == "disallow":
                         self.cluster_seeds_disallow.add((paper_id_a, paper_id_b))
                     elif constraint_string == "require":
-                        if not root_added:
-                            self.cluster_seeds_require[paper_id_a] = cluster_num
-                            root_added = True
-                        self.cluster_seeds_require[paper_id_b] = cluster_num
-                cluster_num += 1
-            self.max_seed_cluster_id = cluster_num
+                        for pid in (paper_id_a, paper_id_b):
+                            if pid not in require_parent:
+                                require_parent[pid] = pid
+                                require_order.append(pid)
+                        ra, rb = _req_find(paper_id_a), _req_find(paper_id_b)
+                        if ra != rb:
+                            require_parent[rb] = ra
+
+            root_to_cluster: Dict[str, int] = {}
+            for pid in require_order:
+                root = _req_find(pid)
+                cid = root_to_cluster.get(root)
+                if cid is None:
+                    cid = len(root_to_cluster)
+                    root_to_cluster[root] = cid
+                self.cluster_seeds_require[pid] = cid
+            self.max_seed_cluster_id = len(root_to_cluster)
         logger.debug("loaded cluster seeds")
         self.num_clusters_for_block_size = num_clusters_for_block_size
         self.train_ratio = train_ratio
@@ -498,28 +938,129 @@ class PDData:
         logger.debug("preprocessing papers")
         self.papers = preprocess_papers_parallel(self.papers, self.n_jobs)
         logger.debug("preprocessed papers")
+        _filter_poison_dois(self.papers, rejected_by_pdf, explicit_arxiv_ids)
         self.multi_doi_pdf_hashes = self.get_multi_doi_pdf_hashes()
+        if rejected_by_pdf:
+            # Dropping an invalid/multi-DOI field must not reactivate a container PDF.
+            for p in self.papers.values():
+                if p.pdf_hash in rejected_by_pdf and (valid_doi := published_doi(p)):
+                    rejected_by_pdf[p.pdf_hash].add(valid_doi)
+            for pdf, values in rejected_by_pdf.items():
+                if len(values) > 1 or any(_DOI_LIST.search(value) for value in values):
+                    self.multi_doi_pdf_hashes.add(pdf)
+        self.running_headers = _running_headers(self.papers, self.multi_doi_pdf_hashes)
         self.correction_notices = self.get_correction_notices()
 
+    def subset_for_seeds(
+        self,
+        paper_ids: Collection[str],
+        *,
+        require_order: Optional[Dict[str, int]] = None,
+        disallow_partners: Optional[Dict[str, Set[str]]] = None,
+        altered_order: Optional[Dict[str, int]] = None,
+    ) -> "PDData":
+        """Shallow view sharing preprocessed papers and dataset-wide hygiene sets, scoped to paper_ids' seeds."""
+        paper_id_set = paper_ids if isinstance(paper_ids, (set, frozenset)) else set(paper_ids)
+        sub = copy.copy(self)
+        cid_map: Dict[int, int] = {}
+        scoped_require: Dict[str, int] = {}
+        require = self.cluster_seeds_require
+        if require:
+            matched_pids = [pid for pid in paper_id_set if pid in require]
+            if len(matched_pids) > 1:
+                if require_order is not None:
+                    matched_pids.sort(key=require_order.__getitem__)
+                else:
+                    matched_set = set(matched_pids)
+                    matched_pids = [pid for pid in require if pid in matched_set]
+            for pid in matched_pids:
+                cid = require[pid]
+                new_cid = cid_map.get(cid)
+                if new_cid is None:
+                    new_cid = len(cid_map)
+                    cid_map[cid] = new_cid
+                scoped_require[pid] = new_cid
+        sub.cluster_seeds_require = scoped_require
+        sub.max_seed_cluster_id = len(cid_map)
+        if self.cluster_seeds_disallow:
+            partners = disallow_partners if disallow_partners is not None else self._disallow_partners()
+            scoped_disallow: Set[Tuple[str, str]] = set()
+            for a in paper_id_set:
+                if (ps := partners.get(a)) is not None:
+                    for b in ps:
+                        if b in paper_id_set and (a, b) in self.cluster_seeds_disallow:
+                            scoped_disallow.add((a, b))
+            sub.cluster_seeds_disallow = scoped_disallow
+        else:
+            sub.cluster_seeds_disallow = set()
+        sub.__dict__.pop("_disallow_partners_cache", None)
+        if self.altered_cluster_papers is not None:
+            if not scoped_require or not self.altered_cluster_papers:
+                sub.altered_cluster_papers = []
+            elif altered_order is not None:
+                scoped_altered = [pid for pid in scoped_require if pid in altered_order]
+                scoped_altered.sort(key=altered_order.__getitem__)
+                sub.altered_cluster_papers = scoped_altered
+            else:
+                sub.altered_cluster_papers = [pid for pid in self.altered_cluster_papers if pid in scoped_require]
+        return sub
+
+    def has_post_cluster_conflict(self, paper_id_1: str, paper_id_2: str) -> bool:
+        """True when two records have a high-confidence post-clustering conflict."""
+        p1 = self.papers[paper_id_1]
+        p2 = self.papers[paper_id_2]
+        if (paper_id_1 in self.correction_notices) != (paper_id_2 in self.correction_notices):
+            if not _shares_work_evidence(p1, p2):
+                return True
+        if _publisher_conflict(p1, p2):
+            return True
+        if _doi_conflict(p1, p2):
+            return True
+        if _pmid_conflict(p1, p2):
+            return True
+        if _boilerplate_conflict(p1, p2, self.multi_doi_pdf_hashes):
+            return True
+        if (
+            paper_id_1 in self.running_headers
+            and paper_id_2 in self.running_headers
+            and p1.title == p2.title
+            and p1.pdf_hash != p2.pdf_hash
+            and not (_surname(p1) and _surname(p1) == _surname(p2))
+            and not _shares_work_evidence(p1, p2)
+        ):
+            return True
+        return False
+
     def get_multi_doi_pdf_hashes(self) -> Set[str]:
-        """Finds pdf_hashes shared by papers that carry different published DOIs.
+        """Finds pdf_hashes that act as multi-work containers (multiple published DOIs or unrelated works).
 
         One PDF often holds several short items: a page of BMJ letters, Nature research
-        highlights, a meeting-abstract supplement. Each item has its own DOI, so a pdf_hash
-        seen with two DOIs names a container, not a paper, and must not force merges.
+        highlights, a meeting-abstract supplement, or a DOI-less magazine/archive bundle.
+        Such a pdf_hash names a container, not a single paper, and must not force merges.
         This spans the whole dataset, not one block: a container PDF is one everywhere.
         The arXiv DOI doesn't count: a preprint record and its published record share one PDF.
 
         Returns
         -------
-        Set[str]: the pdf_hashes that map to more than one distinct published DOI
+        Set[str]: the pdf_hashes that map to more than one distinct published DOI or >=3 unrelated works
         """
         dois_by_hash: Dict[str, Set[str]] = defaultdict(set)
+        papers_by_hash: Dict[str, List[Paper]] = defaultdict(list)
         for paper in self.papers.values():
-            doi = published_doi(paper)
-            if paper.pdf_hash is not None and doi is not None:
-                dois_by_hash[paper.pdf_hash].add(doi)
-        return {pdf_hash for pdf_hash, dois in dois_by_hash.items() if len(dois) > 1}
+            if paper.pdf_hash is not None:
+                papers_by_hash[paper.pdf_hash].append(paper)
+                doi = published_doi(paper)
+                if doi is not None:
+                    dois_by_hash[paper.pdf_hash].add(doi)
+        containers = {pdf_hash for pdf_hash, dois in dois_by_hash.items() if len(dois) > 1}
+        for pdf_hash, recs in papers_by_hash.items():
+            if pdf_hash not in containers:
+                # Only count non-PDF metadata records: multiple PDF extractors (e.g. Grobid + ScienceParse)
+                # parsing one paper's PDF often mis-extract different titles/authors from headers.
+                non_pdf = [p for p in recs if p.source not in PDF_SOURCES]
+                if len(non_pdf) >= 3 and _has_unrelated_works(non_pdf, min_count=3):
+                    containers.add(pdf_hash)
+        return containers
 
     def get_correction_notices(self) -> Set[str]:
         """Finds the papers that are correction notices.
@@ -734,6 +1275,8 @@ class PDData:
             and paper_2.source_id is not None
             and paper_1.source == paper_2.source
             and paper_1.source in PUBLISHER_SOURCES
+            and paper_1.allow_merge_distinct_ids is not True
+            and paper_2.allow_merge_distinct_ids is not True
             and paper_1.source_id != paper_2.source_id
         ):
             # same source but different ids: can't be the same paper
