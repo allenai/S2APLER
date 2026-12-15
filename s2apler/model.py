@@ -6,10 +6,14 @@ from s2apler.data import (
     PDData,
     Paper,
     _BlockConstraints,
+    _doi_conflict,
     _doi_suffix,
     _is_boilerplate_title,
     _is_strict_publisher,
+    _pmid_conflict,
+    _publisher_conflict,
     _same_long_abstract_matrix,
+    _shares_work_evidence,
     _short_title,
     _surname,
     _year,
@@ -223,6 +227,68 @@ class _BoilerplateBucket:
         return False
 
 
+class _IdCorroborationMeta:
+    """O(1) corroboration summary for distinct DOI or PMID groups."""
+
+    __slots__ = ("surnames", "min_year", "max_year", "short_count")
+
+    def __init__(self) -> None:
+        self.surnames: Set[str] = set()
+        self.min_year: int = 0
+        self.max_year: int = 0
+        self.short_count: int = 0
+
+    def add(self, paper: Paper) -> None:
+        surname = _surname(paper)
+        if surname:
+            self.surnames.add(surname)
+        year = _year(paper)
+        if year > 0:
+            if self.min_year == 0 or year < self.min_year:
+                self.min_year = year
+            if year > self.max_year:
+                self.max_year = year
+        if _short_title(paper):
+            self.short_count += 1
+
+    def merge_from(self, other: "_IdCorroborationMeta") -> None:
+        self.surnames |= other.surnames
+        self.short_count += other.short_count
+        if other.max_year > 0:
+            if self.min_year == 0 or other.min_year < self.min_year:
+                self.min_year = other.min_year
+            if other.max_year > self.max_year:
+                self.max_year = other.max_year
+
+    def can_corroborate_self(self) -> bool:
+        year_span = self.max_year - self.min_year if self.max_year > 0 else 0
+        both_short = self.short_count >= 2
+        diff_surname = len(self.surnames) >= 2
+        return (diff_surname and (both_short or year_span >= 3)) or (both_short and year_span >= 5)
+
+    def can_corroborate_paper(self, paper: Paper) -> bool:
+        surname = _surname(paper)
+        year = _year(paper)
+        diff_surname = bool(surname and self.surnames and (len(self.surnames) > 1 or surname not in self.surnames))
+        both_short = _short_title(paper) and self.short_count > 0
+        max_gap = max(abs(year - self.min_year), abs(year - self.max_year)) if (year > 0 and self.max_year > 0) else 0
+        return (diff_surname and (both_short or max_gap >= 3)) or (both_short and max_gap >= 5)
+
+    def can_corroborate_meta(self, other: "_IdCorroborationMeta") -> bool:
+        diff_surname = bool(
+            self.surnames
+            and other.surnames
+            and (len(self.surnames) > 1 or len(other.surnames) > 1 or self.surnames != other.surnames)
+        )
+        both_short = self.short_count > 0 and other.short_count > 0
+        max_gap = (
+            max(abs(self.max_year - other.min_year), abs(other.max_year - self.min_year))
+            if (self.max_year > 0 and other.max_year > 0)
+            else 0
+        )
+        return (diff_surname and (both_short or max_gap >= 3)) or (both_short and max_gap >= 5)
+
+
 class _GroupConflictIndex:
     """Per-cluster O(1) conflict-screening index for incremental joins and PDF bridge guards."""
 
@@ -234,7 +300,9 @@ class _GroupConflictIndex:
         "pub_sids",
         "strict_pub_keys",
         "doi_by_suffix",
+        "doi_meta",
         "pmid_by_val",
+        "pmid_meta",
         "headers_by_title",
         "notices",
         "non_notices",
@@ -249,7 +317,9 @@ class _GroupConflictIndex:
         self.pub_sids: Dict[str, Set[str]] = {}
         self.strict_pub_keys: Set[str] = set()
         self.doi_by_suffix: Dict[str, List[str]] = {}
+        self.doi_meta = _IdCorroborationMeta()
         self.pmid_by_val: Dict[str, List[str]] = {}
+        self.pmid_meta = _IdCorroborationMeta()
         self.headers_by_title: Dict[str, Dict[str, List[str]]] = {}
         self.notices: List[str] = []
         self.non_notices: List[str] = []
@@ -264,6 +334,7 @@ class _GroupConflictIndex:
         if paper.pmid:
             self.work_ids.add(("pmid", paper.pmid))
             self.pmid_by_val.setdefault(paper.pmid, []).append(pid)
+            self.pmid_meta.add(paper)
         if paper.arxiv_id:
             self.work_ids.add(("arxiv_id", paper.arxiv_id))
         if paper.allow_merge_distinct_ids is not True and isinstance(paper.source_id, str):
@@ -278,6 +349,7 @@ class _GroupConflictIndex:
         dsuf = _doi_suffix(paper)
         if dsuf is not None:
             self.doi_by_suffix.setdefault(dsuf, []).append(pid)
+            self.doi_meta.add(paper)
         if pid in dataset.running_headers and paper.title and paper.pdf_hash:
             self.headers_by_title.setdefault(paper.title, {}).setdefault(paper.pdf_hash, []).append(pid)
         if pid in dataset.correction_notices:
@@ -303,8 +375,10 @@ class _GroupConflictIndex:
         self.strict_pub_keys |= other.strict_pub_keys
         for suf, pids in other.doi_by_suffix.items():
             self.doi_by_suffix.setdefault(suf, []).extend(pids)
+        self.doi_meta.merge_from(other.doi_meta)
         for pm, pids in other.pmid_by_val.items():
             self.pmid_by_val.setdefault(pm, []).extend(pids)
+        self.pmid_meta.merge_from(other.pmid_meta)
         for title, by_hash in other.headers_by_title.items():
             dest = self.headers_by_title.setdefault(title, {})
             for h, pids in by_hash.items():
@@ -358,12 +432,22 @@ class _GroupConflictIndex:
                         return True
 
         dsuf = _doi_suffix(paper)
-        if dsuf is not None and self.doi_by_suffix and (len(self.doi_by_suffix) > 1 or dsuf not in self.doi_by_suffix):
+        if (
+            dsuf is not None
+            and self.doi_by_suffix
+            and (len(self.doi_by_suffix) > 1 or dsuf not in self.doi_by_suffix)
+            and self.doi_meta.can_corroborate_paper(paper)
+        ):
             for other_suf, pids in self.doi_by_suffix.items():
                 if other_suf != dsuf and _has_hit(pids):
                     return True
 
-        if paper.pmid and self.pmid_by_val and (len(self.pmid_by_val) > 1 or paper.pmid not in self.pmid_by_val):
+        if (
+            paper.pmid
+            and self.pmid_by_val
+            and (len(self.pmid_by_val) > 1 or paper.pmid not in self.pmid_by_val)
+            and self.pmid_meta.can_corroborate_paper(paper)
+        ):
             for other_pm, pids in self.pmid_by_val.items():
                 if other_pm != paper.pmid and _has_hit(pids):
                     return True
@@ -394,35 +478,8 @@ class _GroupConflictIndex:
         if a.size == 1 and a.single_pid is not None:
             return b.conflicts_with_paper(a.single_pid, dataset, ignore_cluster_seeds=ignore_cluster_seeds)
 
-        require = {} if ignore_cluster_seeds else dataset.cluster_seeds_require
-
         def _lists_conflict(list_a: List[str], list_b: List[str]) -> bool:
-            if not list_a or not list_b:
-                return False
-            if len(list_a) * len(list_b) <= 64:
-                for pid_a in list_a:
-                    seed_a = require.get(pid_a)
-                    for pid_b in list_b:
-                        if seed_a is not None and require.get(pid_b) == seed_a:
-                            continue
-                        if dataset.has_post_cluster_conflict(pid_a, pid_b):
-                            return True
-                return False
-            # Probe a small cross-sample first: conflicting publisher/DOI/PMID groups typically
-            # trigger on the first few pairs, avoiding an O((|a|+|b|)^2) mask build.
-            for pid_a in list_a[:4]:
-                seed_a = require.get(pid_a)
-                for pid_b in list_b[:4]:
-                    if seed_a is not None and require.get(pid_b) == seed_a:
-                        continue
-                    if dataset.has_post_cluster_conflict(pid_a, pid_b):
-                        return True
-            masked = _cluster_conflict_mask(list_a + list_b, dataset, {}, ignore_cluster_seeds=ignore_cluster_seeds)
-            if masked is None:
-                return False
-            i_sub, j_sub, conflict_mask = masked
-            split = len(list_a)
-            return bool((conflict_mask & (i_sub < split) & (j_sub >= split)).any())
+            return _cross_lists_conflict(list_a, list_b, dataset, ignore_cluster_seeds=ignore_cluster_seeds)
 
         if (a.notices and b.non_notices and _lists_conflict(a.notices, b.non_notices)) or (
             b.notices and a.non_notices and _lists_conflict(b.notices, a.non_notices)
@@ -435,19 +492,29 @@ class _GroupConflictIndex:
                 if (len(sa) > 1 or len(sb) > 1 or sa != sb) and _lists_conflict(a.pub_by_key[key], b.pub_by_key[key]):
                     return True
 
-        if a.doi_by_suffix and b.doi_by_suffix:
-            if len(a.doi_by_suffix) > 1 or len(b.doi_by_suffix) > 1 or a.doi_by_suffix.keys() != b.doi_by_suffix.keys():
-                list_a = [pid for pids in a.doi_by_suffix.values() for pid in pids]
-                list_b = [pid for pids in b.doi_by_suffix.values() for pid in pids]
-                if _lists_conflict(list_a, list_b):
-                    return True
+        if (
+            a.doi_by_suffix
+            and b.doi_by_suffix
+            and (
+                len(a.doi_by_suffix) > 1 or len(b.doi_by_suffix) > 1 or a.doi_by_suffix.keys() != b.doi_by_suffix.keys()
+            )
+            and a.doi_meta.can_corroborate_meta(b.doi_meta)
+        ):
+            list_a = [pid for pids in a.doi_by_suffix.values() for pid in pids]
+            list_b = [pid for pids in b.doi_by_suffix.values() for pid in pids]
+            if _lists_conflict(list_a, list_b):
+                return True
 
-        if a.pmid_by_val and b.pmid_by_val:
-            if len(a.pmid_by_val) > 1 or len(b.pmid_by_val) > 1 or a.pmid_by_val.keys() != b.pmid_by_val.keys():
-                list_a = [pid for pids in a.pmid_by_val.values() for pid in pids]
-                list_b = [pid for pids in b.pmid_by_val.values() for pid in pids]
-                if _lists_conflict(list_a, list_b):
-                    return True
+        if (
+            a.pmid_by_val
+            and b.pmid_by_val
+            and (len(a.pmid_by_val) > 1 or len(b.pmid_by_val) > 1 or a.pmid_by_val.keys() != b.pmid_by_val.keys())
+            and a.pmid_meta.can_corroborate_meta(b.pmid_meta)
+        ):
+            list_a = [pid for pids in a.pmid_by_val.values() for pid in pids]
+            list_b = [pid for pids in b.pmid_by_val.values() for pid in pids]
+            if _lists_conflict(list_a, list_b):
+                return True
 
         for title in a.headers_by_title.keys() & b.headers_by_title.keys():
             ha, hb = a.headers_by_title[title], b.headers_by_title[title]
@@ -466,6 +533,40 @@ class _GroupConflictIndex:
                         return True
 
         return False
+
+
+def _reattach_conflicts(
+    pid: str,
+    anchor_idx: _GroupConflictIndex,
+    dataset: PDData,
+    *,
+    ignore_cluster_seeds: bool = False,
+) -> bool:
+    """True when reattaching a blocked PDF-only copy to anchor_idx would violate a real conflict.
+
+    Only permits the narrow case where the sole conflict is a boilerplate-title mismatch against a
+    PDF-less metadata sibling (e.g. MAG/Unpaywall) already grouped with the copy's non-PDF anchor.
+    """
+    if not anchor_idx.conflicts_with_paper(pid, dataset, ignore_cluster_seeds=ignore_cluster_seeds):
+        return False
+    p1 = dataset.papers[pid]
+    require = {} if ignore_cluster_seeds else dataset.cluster_seeds_require
+    seed_pid = require.get(pid)
+    for other_pid in chain(anchor_idx.notices, anchor_idx.non_notices):
+        if seed_pid is not None and require.get(other_pid) == seed_pid:
+            continue
+        if not dataset.has_post_cluster_conflict(pid, other_pid):
+            continue
+        p2 = dataset.papers[other_pid]
+        if p2.pdf_hash is not None:
+            return True
+        if (pid in dataset.correction_notices) != (
+            other_pid in dataset.correction_notices
+        ) and not _shares_work_evidence(p1, p2):
+            return True
+        if _publisher_conflict(p1, p2) or _doi_conflict(p1, p2) or _pmid_conflict(p1, p2):
+            return True
+    return False
 
 
 def _join_clusters_by_ids(
@@ -815,13 +916,24 @@ def _join_clusters_by_ids(
                 pid not in partners
                 and pid not in dataset.cluster_seeds_require
                 and pid not in supervised_pids
+                and paper.allow_merge_distinct_ids is not False
                 and not (paper.doi or paper.pmid or paper.arxiv_id)
             ):
                 copies.append((index, pdf))
         labels = labels.copy()
         for index, pdf in copies:
             if len(anchors[pdf]) == 1:
-                labels[index] = next(iter(anchors[pdf]))
+                anchor_root = next(iter(anchors[pdf]))
+                pid = paper_ids[index]
+                if find(labels[index]) == anchor_root:
+                    continue
+                if group_indices and _reattach_conflicts(
+                    pid, group_indices[anchor_root], dataset, ignore_cluster_seeds=ignore_cluster_seeds
+                ):
+                    continue
+                labels[index] = anchor_root
+                if group_indices:
+                    group_indices[anchor_root].add(pid, dataset)
 
     # Number null-only groups consecutively, as before, so unchanged clusters keep their keys.
     renumbered: Dict[int, int] = {}
@@ -848,6 +960,355 @@ def _encode_optional(values: List[Optional[str]]) -> np.ndarray:
     return encoded
 
 
+class _PreparedConflictArrays:
+    """Linear O(m) encoded per-paper arrays for vectorized conflict evaluation over arbitrary index pairs."""
+
+    def __init__(
+        self,
+        member_pids: List[str],
+        member_papers: List[Paper],
+        dataset: PDData,
+        *,
+        maybe_pub: bool,
+        maybe_doi: bool,
+        maybe_pmid: bool,
+        maybe_boiler: bool,
+        maybe_header: bool,
+        maybe_notice: bool,
+        ignore_cluster_seeds: bool,
+    ) -> None:
+        self.member_papers = member_papers
+        self.maybe_pub = maybe_pub
+        self.maybe_doi = maybe_doi
+        self.maybe_pmid = maybe_pmid
+        self.maybe_boiler = maybe_boiler
+        self.maybe_header = maybe_header
+        self.maybe_notice = maybe_notice
+
+        self.doi_ids = _encode_optional([p.doi for p in member_papers])
+        self.pmid_ids = _encode_optional([p.pmid for p in member_papers])
+        self.arxiv_ids = _encode_optional([p.arxiv_id for p in member_papers])
+        self.abs_prefix_ids = _encode_optional(
+            [
+                p.abstract_ngram_text[:200] if p.abstract_ngram_text and len(p.abstract_ngram_text) >= 200 else None
+                for p in member_papers
+            ]
+        )
+        self.abs_matrix = _same_long_abstract_matrix(member_papers)
+        self.is_notice = (
+            np.array([pid in dataset.correction_notices for pid in member_pids], dtype=bool) if maybe_notice else None
+        )
+        self.surname_ids = _encode_optional([_surname(p) for p in member_papers])
+        self.years = np.array([_year(p) for p in member_papers], dtype=np.int32)
+        self.is_short = np.array([_short_title(p) for p in member_papers], dtype=bool)
+        self.title_ids = _encode_optional([p.title if p.title else None for p in member_papers])
+
+        self.pub_keys = _encode_optional([source_key(p.source) or None for p in member_papers]) if maybe_pub else None
+        self.sid_ids = (
+            _encode_optional(
+                [
+                    p.source_id.strip() if isinstance(p.source_id, str) and p.source_id.strip() else None
+                    for p in member_papers
+                ]
+            )
+            if maybe_pub
+            else None
+        )
+        self.allow_merge_true = (
+            np.array([p.allow_merge_distinct_ids is True for p in member_papers], dtype=bool) if maybe_pub else None
+        )
+        self.strict_pub = np.array([_is_strict_publisher(p) for p in member_papers], dtype=bool) if maybe_pub else None
+        self.doi_suf_ids = (
+            _encode_optional([_doi_suffix(p) for p in member_papers]) if (maybe_doi or maybe_boiler) else None
+        )
+        self.pdf_ids = _encode_optional([p.pdf_hash for p in member_papers]) if (maybe_boiler or maybe_header) else None
+        self.is_boiler = (
+            np.array([_is_boilerplate_title(p.title) for p in member_papers], dtype=bool) if maybe_boiler else None
+        )
+        self.non_container_pdf_ids = (
+            _encode_optional(
+                [
+                    p.pdf_hash if p.pdf_hash and p.pdf_hash not in dataset.multi_doi_pdf_hashes else None
+                    for p in member_papers
+                ]
+            )
+            if maybe_boiler
+            else None
+        )
+        self.is_header = (
+            np.array([pid in dataset.running_headers for pid in member_pids], dtype=bool) if maybe_header else None
+        )
+        require = {} if ignore_cluster_seeds else dataset.cluster_seeds_require
+        self.req_ids = np.array([require.get(pid, -1) for pid in member_pids], dtype=np.int64) if require else None
+
+    @classmethod
+    def build(
+        cls, member_pids: List[str], dataset: PDData, *, ignore_cluster_seeds: bool = False
+    ) -> Optional["_PreparedConflictArrays"]:
+        member_papers = [dataset.papers[pid] for pid in member_pids]
+
+        pub_sids: Dict[str, Set[str]] = defaultdict(set)
+        strict_pub_keys: Set[str] = set()
+        doi_suffixes: Set[str] = set()
+        doi_meta = _IdCorroborationMeta()
+        pmids: Set[str] = set()
+        pmid_meta = _IdCorroborationMeta()
+        boilerplate_count = 0
+        boiler_pdfs: Set[Optional[str]] = set()
+        header_hashes: Dict[str, Set[str]] = defaultdict(set)
+        has_notice = False
+        has_non_notice = False
+
+        for pid, paper in zip(member_pids, member_papers):
+            if (
+                paper.allow_merge_distinct_ids is not True
+                and isinstance(paper.source_id, str)
+                and paper.source_id.strip()
+            ):
+                key = source_key(paper.source)
+                if key:
+                    pub_sids[key].add(paper.source_id.strip())
+                    if _is_strict_publisher(paper):
+                        strict_pub_keys.add(key)
+            suffix = _doi_suffix(paper)
+            if suffix is not None:
+                doi_suffixes.add(suffix)
+                doi_meta.add(paper)
+            if paper.pmid is not None:
+                pmids.add(paper.pmid)
+                pmid_meta.add(paper)
+            if _is_boilerplate_title(paper.title):
+                boilerplate_count += 1
+                boiler_pdfs.add(
+                    paper.pdf_hash if paper.pdf_hash and paper.pdf_hash not in dataset.multi_doi_pdf_hashes else None
+                )
+            if pid in dataset.running_headers and paper.title and paper.pdf_hash:
+                header_hashes[paper.title].add(paper.pdf_hash)
+            if pid in dataset.correction_notices:
+                has_notice = True
+            else:
+                has_non_notice = True
+
+        maybe_pub = any(len(pub_sids[k]) >= 2 for k in strict_pub_keys)
+        maybe_doi = len(doi_suffixes) >= 2 and doi_meta.can_corroborate_self()
+        maybe_pmid = len(pmids) >= 2 and pmid_meta.can_corroborate_self()
+        maybe_boiler = boilerplate_count >= 2 and not (len(boiler_pdfs) == 1 and None not in boiler_pdfs)
+        maybe_header = any(len(hashes) >= 2 for hashes in header_hashes.values())
+        maybe_notice = has_notice and has_non_notice
+        if not (maybe_pub or maybe_doi or maybe_pmid or maybe_boiler or maybe_header or maybe_notice):
+            return None
+
+        return cls(
+            member_pids,
+            member_papers,
+            dataset,
+            maybe_pub=maybe_pub,
+            maybe_doi=maybe_doi,
+            maybe_pmid=maybe_pmid,
+            maybe_boiler=maybe_boiler,
+            maybe_header=maybe_header,
+            maybe_notice=maybe_notice,
+            ignore_cluster_seeds=ignore_cluster_seeds,
+        )
+
+    def eval_pairs(self, i_sub: np.ndarray, j_sub: np.ndarray, uri_evidence: Optional[np.ndarray] = None) -> np.ndarray:
+        evidence = (
+            ((self.doi_ids[i_sub] > 0) & (self.doi_ids[i_sub] == self.doi_ids[j_sub]))
+            | ((self.pmid_ids[i_sub] > 0) & (self.pmid_ids[i_sub] == self.pmid_ids[j_sub]))
+            | ((self.arxiv_ids[i_sub] > 0) & (self.arxiv_ids[i_sub] == self.arxiv_ids[j_sub]))
+            | ((self.abs_prefix_ids[i_sub] > 0) & (self.abs_prefix_ids[i_sub] == self.abs_prefix_ids[j_sub]))
+        )
+        if uri_evidence is not None:
+            evidence |= uri_evidence
+        if self.abs_matrix is not None:
+            uid_of, uid_match = self.abs_matrix
+            both_u = (uid_of[i_sub] >= 0) & (uid_of[j_sub] >= 0)
+            if both_u.any():
+                evidence[both_u] |= uid_match[uid_of[i_sub[both_u]], uid_of[j_sub[both_u]]]
+
+        no_evidence = ~evidence
+        conflict_mask = np.zeros(len(i_sub), dtype=bool)
+
+        if self.maybe_notice and self.is_notice is not None:
+            conflict_mask |= (self.is_notice[i_sub] != self.is_notice[j_sub]) & no_evidence
+
+        both_years = (self.years[i_sub] > 0) & (self.years[j_sub] > 0)
+        year_gap = np.where(both_years, np.abs(self.years[i_sub] - self.years[j_sub]), 0)
+        both_surnames = (self.surname_ids[i_sub] > 0) & (self.surname_ids[j_sub] > 0)
+        same_surname = both_surnames & (self.surname_ids[i_sub] == self.surname_ids[j_sub])
+        diff_surname = both_surnames & (self.surname_ids[i_sub] != self.surname_ids[j_sub])
+
+        if (
+            self.maybe_pub
+            and self.pub_keys is not None
+            and self.sid_ids is not None
+            and self.allow_merge_true is not None
+            and self.strict_pub is not None
+        ):
+            same_title = (self.title_ids[i_sub] > 0) & (self.title_ids[i_sub] == self.title_ids[j_sub])
+            reprint_exempt = same_title & same_surname & (~self.is_short[i_sub] | (year_gap < 3))
+            conflict_mask |= (
+                (self.pub_keys[i_sub] > 0)
+                & (self.pub_keys[i_sub] == self.pub_keys[j_sub])
+                & ~self.allow_merge_true[i_sub]
+                & ~self.allow_merge_true[j_sub]
+                & (self.strict_pub[i_sub] | self.strict_pub[j_sub])
+                & (self.sid_ids[i_sub] > 0)
+                & (self.sid_ids[j_sub] > 0)
+                & (self.sid_ids[i_sub] != self.sid_ids[j_sub])
+                & no_evidence
+                & ~reprint_exempt
+            )
+
+        if self.maybe_doi or self.maybe_pmid:
+            both_short = self.is_short[i_sub] & self.is_short[j_sub]
+            corroborated = (diff_surname & (both_short | (year_gap >= 3))) | (
+                both_short & (year_gap >= 5) & ~both_surnames
+            )
+            if self.maybe_doi and self.doi_suf_ids is not None:
+                conflict_mask |= (
+                    (self.doi_suf_ids[i_sub] > 0)
+                    & (self.doi_suf_ids[j_sub] > 0)
+                    & (self.doi_suf_ids[i_sub] != self.doi_suf_ids[j_sub])
+                    & corroborated
+                    & no_evidence
+                )
+            if self.maybe_pmid:
+                conflict_mask |= (
+                    (self.pmid_ids[i_sub] > 0)
+                    & (self.pmid_ids[j_sub] > 0)
+                    & (self.pmid_ids[i_sub] != self.pmid_ids[j_sub])
+                    & corroborated
+                    & no_evidence
+                )
+
+        if (self.maybe_boiler or self.maybe_header) and self.pdf_ids is not None:
+            if self.maybe_boiler and self.is_boiler is not None and self.non_container_pdf_ids is not None:
+                same_non_container_pdf = (self.non_container_pdf_ids[i_sub] > 0) & (
+                    self.non_container_pdf_ids[i_sub] == self.non_container_pdf_ids[j_sub]
+                )
+                boiler_disagree = (
+                    diff_surname
+                    | (both_years & (year_gap >= 2))
+                    | (
+                        (self.pmid_ids[i_sub] > 0)
+                        & (self.pmid_ids[j_sub] > 0)
+                        & (self.pmid_ids[i_sub] != self.pmid_ids[j_sub])
+                    )
+                    | (
+                        (self.pdf_ids[i_sub] > 0)
+                        & (self.pdf_ids[j_sub] > 0)
+                        & (self.pdf_ids[i_sub] != self.pdf_ids[j_sub])
+                        & ~same_surname
+                    )
+                )
+                if self.doi_suf_ids is not None:
+                    boiler_disagree |= (
+                        (self.doi_suf_ids[i_sub] > 0)
+                        & (self.doi_suf_ids[j_sub] > 0)
+                        & (self.doi_suf_ids[i_sub] != self.doi_suf_ids[j_sub])
+                    )
+                conflict_mask |= (
+                    self.is_boiler[i_sub]
+                    & self.is_boiler[j_sub]
+                    & no_evidence
+                    & ~same_non_container_pdf
+                    & boiler_disagree
+                )
+            if self.maybe_header and self.is_header is not None:
+                conflict_mask |= (
+                    self.is_header[i_sub]
+                    & self.is_header[j_sub]
+                    & (self.title_ids[i_sub] == self.title_ids[j_sub])
+                    & (self.pdf_ids[i_sub] != self.pdf_ids[j_sub])
+                    & ~same_surname
+                    & no_evidence
+                )
+
+        if self.req_ids is not None and conflict_mask.any():
+            conflict_mask &= ~((self.req_ids[i_sub] >= 0) & (self.req_ids[i_sub] == self.req_ids[j_sub]))
+
+        return conflict_mask
+
+
+def _cross_lists_conflict(
+    list_a: List[str], list_b: List[str], dataset: PDData, *, ignore_cluster_seeds: bool = False
+) -> bool:
+    """True if any cross-pair (a in list_a, b in list_b) triggers a post-cluster conflict.
+
+    Evaluates strictly O(|list_a| * |list_b|) cross-pairs in bounded memory chunks, never
+    computing intra-group pairs (avoiding cubic scaling when small roots merge into a large root).
+    """
+    na, nb = len(list_a), len(list_b)
+    if na == 0 or nb == 0:
+        return False
+    if na > nb:
+        list_a, list_b = list_b, list_a
+        na, nb = nb, na
+
+    require = {} if ignore_cluster_seeds else dataset.cluster_seeds_require
+    if na * nb <= 256:
+        for pid_a in list_a:
+            seed_a = require.get(pid_a)
+            for pid_b in list_b:
+                if seed_a is not None and require.get(pid_b) == seed_a:
+                    continue
+                if dataset.has_post_cluster_conflict(pid_a, pid_b):
+                    return True
+        return False
+
+    # Fast 4x4 probe: conflicting publisher/DOI/PMID clusters typically trigger immediately.
+    for pid_a in list_a[:4]:
+        seed_a = require.get(pid_a)
+        for pid_b in list_b[:4]:
+            if seed_a is not None and require.get(pid_b) == seed_a:
+                continue
+            if dataset.has_post_cluster_conflict(pid_a, pid_b):
+                return True
+
+    member_pids = list_a + list_b
+    prep = _PreparedConflictArrays.build(member_pids, dataset, ignore_cluster_seeds=ignore_cluster_seeds)
+    if prep is None:
+        return False
+
+    uri_a: Dict[str, List[int]] = defaultdict(list)
+    for idx in range(na):
+        uris = prep.member_papers[idx].source_uris
+        if uris:
+            for uri in set(uris):
+                uri_a[uri].append(idx)
+    shared_uris: Dict[str, Tuple[np.ndarray, List[int]]] = {}
+    if uri_a:
+        uri_b: Dict[str, List[int]] = defaultdict(list)
+        for idx in range(nb):
+            uris = prep.member_papers[na + idx].source_uris
+            if uris:
+                for uri in set(uris):
+                    if uri in uri_a:
+                        uri_b[uri].append(idx)
+        for uri, b_idxs in uri_b.items():
+            shared_uris[uri] = (np.array(uri_a[uri], dtype=np.int32), b_idxs)
+
+    chunk_b = max(1, 250_000 // na)
+    a_range = np.arange(na, dtype=np.int32)
+    for j0 in range(0, nb, chunk_b):
+        j1 = min(nb, j0 + chunk_b)
+        cb = j1 - j0
+        i_chunk = np.repeat(a_range, cb)
+        j_chunk = np.tile(np.arange(na + j0, na + j1, dtype=np.int32), na)
+        uri_ev: Optional[np.ndarray] = None
+        if shared_uris:
+            uri_ev_2d = np.zeros((na, cb), dtype=bool)
+            for a_arr, b_idxs in shared_uris.values():
+                local_b = [b_i - j0 for b_i in b_idxs if j0 <= b_i < j1]
+                if local_b:
+                    uri_ev_2d[np.ix_(a_arr, np.array(local_b, dtype=np.int32))] = True
+            uri_ev = uri_ev_2d.ravel()
+        if prep.eval_pairs(i_chunk, j_chunk, uri_ev).any():
+            return True
+    return False
+
+
 def _cluster_conflict_mask(
     member_pids: List[str],
     dataset: PDData,
@@ -856,199 +1317,33 @@ def _cluster_conflict_mask(
 ) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]]:
     """Return (i_sub, j_sub, conflict_mask) for a cluster, or None if no safeguards trigger.
 
-    Uses an O(|C|) bucket screen first, then evaluates exact conflict semantics in vectorized
-    NumPy with prefix-filtered abstract matching so large clusters (e.g. 1,500 boilerplate
-    records) finish in milliseconds instead of quadratic Python loops.
+    Uses an O(|C|) bucket and corroboration screen first, then evaluates exact conflict semantics
+    in vectorized NumPy with prefix-filtered abstract matching so large clusters (e.g. 1,500
+    boilerplate records) finish in milliseconds instead of quadratic Python loops.
     """
     m = len(member_pids)
-    member_papers = [dataset.papers[pid] for pid in member_pids]
-
-    pub_sids: Dict[str, Set[str]] = defaultdict(set)
-    strict_pub_keys: Set[str] = set()
-    doi_suffixes: Set[str] = set()
-    pmids: Set[str] = set()
-    boilerplate_count = 0
-    header_hashes: Dict[str, Set[str]] = defaultdict(set)
-    has_notice = False
-    has_non_notice = False
-
-    for pid, paper in zip(member_pids, member_papers):
-        if paper.allow_merge_distinct_ids is not True and isinstance(paper.source_id, str) and paper.source_id.strip():
-            key = source_key(paper.source)
-            if key:
-                pub_sids[key].add(paper.source_id.strip())
-                if _is_strict_publisher(paper):
-                    strict_pub_keys.add(key)
-        suffix = _doi_suffix(paper)
-        if suffix is not None:
-            doi_suffixes.add(suffix)
-        if paper.pmid is not None:
-            pmids.add(paper.pmid)
-        if _is_boilerplate_title(paper.title):
-            boilerplate_count += 1
-        if pid in dataset.running_headers and paper.title and paper.pdf_hash:
-            header_hashes[paper.title].add(paper.pdf_hash)
-        if pid in dataset.correction_notices:
-            has_notice = True
-        else:
-            has_non_notice = True
-
-    maybe_pub = any(len(pub_sids[k]) >= 2 for k in strict_pub_keys)
-    maybe_doi = len(doi_suffixes) >= 2
-    maybe_pmid = len(pmids) >= 2
-    maybe_boiler = boilerplate_count >= 2
-    maybe_header = any(len(hashes) >= 2 for hashes in header_hashes.values())
-    maybe_notice = has_notice and has_non_notice
-    if not (maybe_pub or maybe_doi or maybe_pmid or maybe_boiler or maybe_header or maybe_notice):
+    prep = _PreparedConflictArrays.build(member_pids, dataset, ignore_cluster_seeds=ignore_cluster_seeds)
+    if prep is None:
         return None
 
     i_sub, j_sub = np.triu_indices(m, k=1)
-    n_pairs = len(i_sub)
-
-    doi_ids = _encode_optional([p.doi for p in member_papers])
-    pmid_ids = _encode_optional([p.pmid for p in member_papers])
-    arxiv_ids = _encode_optional([p.arxiv_id for p in member_papers])
-    abs_prefix_ids = _encode_optional(
-        [
-            p.abstract_ngram_text[:200] if p.abstract_ngram_text and len(p.abstract_ngram_text) >= 200 else None
-            for p in member_papers
-        ]
-    )
-
-    evidence = (
-        ((doi_ids[i_sub] > 0) & (doi_ids[i_sub] == doi_ids[j_sub]))
-        | ((pmid_ids[i_sub] > 0) & (pmid_ids[i_sub] == pmid_ids[j_sub]))
-        | ((arxiv_ids[i_sub] > 0) & (arxiv_ids[i_sub] == arxiv_ids[j_sub]))
-        | ((abs_prefix_ids[i_sub] > 0) & (abs_prefix_ids[i_sub] == abs_prefix_ids[j_sub]))
-    )
-
+    uri_evidence: Optional[np.ndarray] = None
     uri_buckets: Dict[str, List[int]] = defaultdict(list)
-    for idx, paper in enumerate(member_papers):
+    for idx, paper in enumerate(prep.member_papers):
         if paper.source_uris:
             for uri in set(paper.source_uris):
                 uri_buckets[uri].append(idx)
-    for bucket in uri_buckets.values():
-        if len(bucket) > 1:
-            arr = np.array(bucket, dtype=np.int64)
-            bi, bj = np.triu_indices(len(arr), k=1)
-            evidence[condensed_offsets(arr[bi], arr[bj], m)] = True
+    if any(len(bucket) > 1 for bucket in uri_buckets.values()):
+        uri_evidence = np.zeros(len(i_sub), dtype=bool)
+        for bucket in uri_buckets.values():
+            if len(bucket) > 1:
+                arr = np.array(bucket, dtype=np.int64)
+                bi, bj = np.triu_indices(len(arr), k=1)
+                uri_evidence[condensed_offsets(arr[bi], arr[bj], m)] = True
 
-    abs_matrix = _same_long_abstract_matrix(member_papers)
-    if abs_matrix is not None:
-        uid_of, uid_match = abs_matrix
-        both_u = (uid_of[i_sub] >= 0) & (uid_of[j_sub] >= 0)
-        if both_u.any():
-            evidence[both_u] |= uid_match[uid_of[i_sub[both_u]], uid_of[j_sub[both_u]]]
-
-    no_evidence = ~evidence
-    conflict_mask = np.zeros(n_pairs, dtype=bool)
-
-    if maybe_notice:
-        is_notice = np.array([pid in dataset.correction_notices for pid in member_pids], dtype=bool)
-        conflict_mask |= (is_notice[i_sub] != is_notice[j_sub]) & no_evidence
-
-    surname_ids = _encode_optional([_surname(p) for p in member_papers])
-    years = np.array([_year(p) for p in member_papers], dtype=np.int32)
-    is_short = np.array([_short_title(p) for p in member_papers], dtype=bool)
-    title_ids = _encode_optional([p.title if p.title else None for p in member_papers])
-
-    both_years = (years[i_sub] > 0) & (years[j_sub] > 0)
-    year_gap = np.where(both_years, np.abs(years[i_sub] - years[j_sub]), 0)
-    both_surnames = (surname_ids[i_sub] > 0) & (surname_ids[j_sub] > 0)
-    same_surname = both_surnames & (surname_ids[i_sub] == surname_ids[j_sub])
-    diff_surname = both_surnames & (surname_ids[i_sub] != surname_ids[j_sub])
-
-    if maybe_pub:
-        pub_keys = _encode_optional([source_key(p.source) or None for p in member_papers])
-        sid_ids = _encode_optional(
-            [
-                p.source_id.strip() if isinstance(p.source_id, str) and p.source_id.strip() else None
-                for p in member_papers
-            ]
-        )
-        allow_merge_true = np.array([p.allow_merge_distinct_ids is True for p in member_papers], dtype=bool)
-        strict_pub = np.array([_is_strict_publisher(p) for p in member_papers], dtype=bool)
-        same_title = (title_ids[i_sub] > 0) & (title_ids[i_sub] == title_ids[j_sub])
-        reprint_exempt = same_title & same_surname & (~is_short[i_sub] | (year_gap < 3))
-        conflict_mask |= (
-            (pub_keys[i_sub] > 0)
-            & (pub_keys[i_sub] == pub_keys[j_sub])
-            & ~allow_merge_true[i_sub]
-            & ~allow_merge_true[j_sub]
-            & (strict_pub[i_sub] | strict_pub[j_sub])
-            & (sid_ids[i_sub] > 0)
-            & (sid_ids[j_sub] > 0)
-            & (sid_ids[i_sub] != sid_ids[j_sub])
-            & no_evidence
-            & ~reprint_exempt
-        )
-
-    doi_suf_ids = _encode_optional([_doi_suffix(p) for p in member_papers]) if (maybe_doi or maybe_boiler) else None
-
-    if maybe_doi or maybe_pmid:
-        both_short = is_short[i_sub] & is_short[j_sub]
-        corroborated = (diff_surname & (both_short | (year_gap >= 3))) | (both_short & (year_gap >= 5) & ~both_surnames)
-        if maybe_doi and doi_suf_ids is not None:
-            conflict_mask |= (
-                (doi_suf_ids[i_sub] > 0)
-                & (doi_suf_ids[j_sub] > 0)
-                & (doi_suf_ids[i_sub] != doi_suf_ids[j_sub])
-                & corroborated
-                & no_evidence
-            )
-        if maybe_pmid:
-            conflict_mask |= (
-                (pmid_ids[i_sub] > 0)
-                & (pmid_ids[j_sub] > 0)
-                & (pmid_ids[i_sub] != pmid_ids[j_sub])
-                & corroborated
-                & no_evidence
-            )
-
-    if maybe_boiler or maybe_header:
-        pdf_ids = _encode_optional([p.pdf_hash for p in member_papers])
-        if maybe_boiler:
-            is_boiler = np.array([_is_boilerplate_title(p.title) for p in member_papers], dtype=bool)
-            non_container_pdf_ids = _encode_optional(
-                [
-                    p.pdf_hash if p.pdf_hash and p.pdf_hash not in dataset.multi_doi_pdf_hashes else None
-                    for p in member_papers
-                ]
-            )
-            same_non_container_pdf = (non_container_pdf_ids[i_sub] > 0) & (
-                non_container_pdf_ids[i_sub] == non_container_pdf_ids[j_sub]
-            )
-            boiler_disagree = (
-                diff_surname
-                | (both_years & (year_gap >= 2))
-                | ((pmid_ids[i_sub] > 0) & (pmid_ids[j_sub] > 0) & (pmid_ids[i_sub] != pmid_ids[j_sub]))
-                | ((pdf_ids[i_sub] > 0) & (pdf_ids[j_sub] > 0) & (pdf_ids[i_sub] != pdf_ids[j_sub]) & ~same_surname)
-            )
-            if doi_suf_ids is not None:
-                boiler_disagree |= (
-                    (doi_suf_ids[i_sub] > 0) & (doi_suf_ids[j_sub] > 0) & (doi_suf_ids[i_sub] != doi_suf_ids[j_sub])
-                )
-            conflict_mask |= (
-                is_boiler[i_sub] & is_boiler[j_sub] & no_evidence & ~same_non_container_pdf & boiler_disagree
-            )
-        if maybe_header:
-            is_header = np.array([pid in dataset.running_headers for pid in member_pids], dtype=bool)
-            conflict_mask |= (
-                is_header[i_sub]
-                & is_header[j_sub]
-                & (title_ids[i_sub] == title_ids[j_sub])
-                & (pdf_ids[i_sub] != pdf_ids[j_sub])
-                & ~same_surname
-                & no_evidence
-            )
-
+    conflict_mask = prep.eval_pairs(i_sub, j_sub, uri_evidence)
     if not conflict_mask.any():
         return None
-
-    require = {} if ignore_cluster_seeds else dataset.cluster_seeds_require
-    if require:
-        req_ids = np.array([require.get(pid, -1) for pid in member_pids], dtype=np.int64)
-        conflict_mask &= ~((req_ids[i_sub] >= 0) & (req_ids[i_sub] == req_ids[j_sub]))
 
     if partial_supervision:
         pid_to_local = {pid: idx for idx, pid in enumerate(member_pids)}

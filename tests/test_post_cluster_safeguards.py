@@ -1666,3 +1666,92 @@ class TestReviewRegressionFixes:
         elapsed = time.perf_counter() - t0
         assert len(pred) == n
         assert elapsed < 2.0, f"fragmented null-title PDF join took {elapsed:.2f}s for {n} records"
+
+    def test_blocked_pdf_reattachment_does_not_undo_publisher_or_running_header_conflicts(self):
+        # Astra round-7 #1: blocked-PDF reattachment must not reunite PDF records that have
+        # allow_merge_distinct_ids=False conflicts or conflicting running headers on different PDFs.
+        clusterer = Clusterer(
+            FeaturizationInfo(),
+            _ConstantClassifier(0.1),
+            n_jobs=1,
+            use_default_constraints_as_supervision=True,
+        )
+        clusterer.set_params({"eps": 0.5})
+
+        papers_pub = {
+            "a": _paper(source="Grobid", source_id="g1", allow_merge_distinct_ids=False, pdf_hash="h"),
+            "b": _paper(source="Grobid", source_id="g2", allow_merge_distinct_ids=False, pdf_hash="h"),
+            "c": _paper(source="Sage", source_id="s1", pdf_hash="h"),
+        }
+        ds_pub = PDData(papers_pub, name="reattach_strict_pdf", mode="inference")
+        pred_pub, _ = clusterer.predict({"b": ["a", "b", "c"]}, ds_pub)
+        assert not any({"a", "b"}.issubset(g) for g in pred_pub.values())
+
+        papers_hdr = {
+            "a1": _paper(
+                title="First Completely Different Article",
+                authors=[("Alice", "Smith")],
+                doi="10.1234/shared",
+                source="Sage",
+                source_id="s1",
+                pdf_hash="p1",
+            ),
+            "a2": _paper(
+                title="Second Unrelated Manuscript Title",
+                authors=[("Bob", "Jones")],
+                doi="10.1234/shared",
+                source="Crossref",
+                source_id="c2",
+                pdf_hash="p2",
+            ),
+            "h1": _paper(title="Proceedings Running Header", authors=[], source="Grobid", pdf_hash="p1"),
+            "h2": _paper(title="Proceedings Running Header", authors=[], source="Grobid", pdf_hash="p2"),
+        }
+        ds_hdr = PDData(papers_hdr, name="reattach_running_headers", mode="inference")
+        assert ds_hdr.has_post_cluster_conflict("h1", "h2")
+        pred_hdr, _ = clusterer.predict({"b": ["a1", "a2", "h1", "h2"]}, ds_hdr)
+        assert not any({"h1", "h2"}.issubset(g) for g in pred_hdr.values())
+
+    def test_big_root_merging_compatible_small_pmid_roots_is_not_cubic(self):
+        # Astra round-7 #2: 18*k null-title Grobid records (16*k sharing PMID 1, remaining k pairs
+        # with distinct PMIDs) sharing one pdf_hash used to rebuild quadratic masks on every merge.
+        k = 80
+        papers = {}
+        for i in range(16 * k):
+            papers[f"big_{i}"] = _paper(title=None, source="Grobid", year=2020, pmid="1", pdf_hash="h")
+        for i in range(k):
+            papers[f"sm_{i}_0"] = _paper(title=None, source="Grobid", year=2020, pmid=f"pm_{i}", pdf_hash="h")
+            papers[f"sm_{i}_1"] = _paper(title=None, source="Grobid", year=2020, pmid=f"pm_{i}", pdf_hash="h")
+        dataset = PDData(papers, name="big_root_pmid_pdf", mode="inference")
+        clusterer = Clusterer(
+            FeaturizationInfo(),
+            _ConstantClassifier(0.9),
+            n_jobs=1,
+            use_default_constraints_as_supervision=True,
+        )
+        clusterer.set_params({"eps": 0.5})
+        t0 = time.perf_counter()
+        pred, _ = clusterer.predict({"b": list(papers)}, dataset)
+        elapsed = time.perf_counter() - t0
+        assert len(pred) == 1
+        assert elapsed < 1.0, f"big-root PDF join took {elapsed:.2f}s for {18 * k} records"
+
+    def test_null_title_uncorroborated_pmid_pdf_batch_uses_linear_memory(self):
+        # Astra round-7 #3: 2,000 null-title Grobid records with identical year and distinct PMIDs
+        # sharing one pdf_hash must not allocate a quadratic triangular conflict matrix (~78 MiB).
+        import tracemalloc
+
+        n = 2000
+        papers = {
+            f"p{i}": _paper(title=None, source="Grobid", year=2020, pmid=f"pm_{i}", pdf_hash="h") for i in range(n)
+        }
+        dataset = PDData(papers, name="null_pmid_linear_mem", mode="inference")
+        pids = list(papers)
+        tracemalloc.start()
+        try:
+            joined = _join_clusters_by_ids(pids, list(range(n)), dataset, first_null_label=0, join_titled=False)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        assert len(set(joined)) == 1
+        assert peak < 15 * 1024 * 1024, f"null-title PDF join peaked at {peak / (1024 * 1024):.1f} MiB"
