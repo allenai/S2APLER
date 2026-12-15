@@ -3390,3 +3390,104 @@ class TestReviewRegressionFixes:
         }
         ds_real = PDData(papers_real, name="rh_genuine", mode="inference")
         assert ds_real.running_headers == {"g1", "g2"}
+
+    def test_incremental_pub_exempt_preserves_reprint_and_only_sid_with_authorless_seed(self):
+        # Astra round-29 #1: an authorless seed sharing a URI with same-author reprints must not
+        # strip reprint exemption from the cover or trigger quadratic per-sid scans (~2.0s / 640k
+        # calls at 1,601 records before fix), even when the other records have distinct source_ids.
+        import time
+        from unittest.mock import patch
+
+        n = 800
+        papers = {
+            str(i): _paper(
+                title="Alpha beta gamma delta epsilon",
+                source="X",
+                allow_merge_distinct_ids=False,
+                source_id="A" if i == 0 or i > n else f"B{i}",
+                authors=[] if i == 0 else [("", "Jones")],
+                source_uris=["https://example.org/u"] if i <= n else [],
+                pdf_hash="h",
+            )
+            for i in range(2 * n + 1)
+        }
+        ds = PDData(papers, name="inc_pub_only_sid", mode="inference", cluster_seeds={"0": {"1": "require"}})
+        clusterer = Clusterer(FeaturizationInfo(), None, n_jobs=1)
+
+        orig = ds.has_post_cluster_conflict
+        calls = 0
+
+        def counting(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            return orig(*args, **kwargs)
+
+        t0 = time.perf_counter()
+        with patch.object(ds, "has_post_cluster_conflict", side_effect=counting):
+            out = clusterer.predict_incremental(list(ds.papers), ds)
+        dt = time.perf_counter() - t0
+        assert len(out) == 1 and len(next(iter(out.values()))) == 2 * n + 1
+        assert calls == 0, f"expected 0 scalar conflict calls via only_sid + reprint cover, got {calls}"
+        assert dt < 1.0, f"incremental authorless-seed publisher cover took {dt:.2f}s"
+
+        # A distinct source_id ('C') without the URI still conflicts with authorless seed '0' ('A').
+        papers_c = {
+            "0": _paper(
+                title="Alpha beta gamma delta epsilon",
+                source="X",
+                allow_merge_distinct_ids=False,
+                source_id="A",
+                authors=[],
+                source_uris=["https://example.org/u"],
+                pdf_hash="h",
+            ),
+            "1": _paper(
+                title="Alpha beta gamma delta epsilon",
+                source="X",
+                allow_merge_distinct_ids=False,
+                source_id="B",
+                authors=[("", "Jones")],
+                source_uris=["https://example.org/u"],
+                pdf_hash="h",
+            ),
+            "2": _paper(
+                title="Alpha beta gamma delta epsilon",
+                source="X",
+                allow_merge_distinct_ids=False,
+                source_id="C",
+                authors=[("", "Jones")],
+                source_uris=[],
+                pdf_hash="h",
+            ),
+        }
+        ds_c = PDData(papers_c, name="inc_pub_only_sid_split", mode="inference", cluster_seeds={"0": {"1": "require"}})
+        out_c = clusterer.predict_incremental(["0", "1", "2"], ds_c)
+        assert {frozenset(v) for v in out_c.values()} == {frozenset({"0", "1"}), frozenset({"2"})}
+
+    def test_timo_subset_for_seeds_scales_linearly_across_many_seeded_blocks(self):
+        # Astra round-29 #2: TIMO predict_one across B independent seeded blocks must scope seeds
+        # in O(|block|) per block instead of scanning all B seeds per block (O(B^2)).
+        import time
+        from s2apler.timo.interface import Instance, Predictor, PredictorConfig
+
+        pr = Predictor.__new__(Predictor)
+        pr._config = PredictorConfig(n_jobs=1)
+        pr.clusterer = Clusterer(FeaturizationInfo(), _ConstantClassifier(0.1), n_jobs=1)
+        pr.clusterer.set_params({"eps": 0.5})
+
+        n_blocks = 2000
+        papers = {}
+        seeds = {}
+        for b in range(n_blocks):
+            p0, p1, p2 = str(3 * b), str(3 * b + 1), str(3 * b + 2)
+            papers[p0] = {"sourced_paper_id": p0, "title": "alpha", "block": str(b)}
+            papers[p1] = {"sourced_paper_id": p1, "title": "alpha", "block": str(b)}
+            papers[p2] = {"sourced_paper_id": p2, "title": "alpha", "block": str(b)}
+            seeds[p0] = {p1: "require", p2: "disallow"}
+        inst = Instance(papers=papers, cluster_seeds=seeds)
+        t0 = time.perf_counter()
+        out = pr.predict_one(inst).prediction
+        dt = time.perf_counter() - t0
+        assert len(out) == 2 * n_blocks
+        assert sum(len(v) for v in out.values()) == 3 * n_blocks
+        assert dt < 4.0, f"TIMO predict_one across {n_blocks} seeded blocks took {dt:.2f}s"

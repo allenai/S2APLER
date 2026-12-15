@@ -1,4 +1,4 @@
-from typing import Optional, Union, Dict, List, Any, Tuple, Set, NamedTuple
+from typing import Optional, Union, Dict, List, Any, Tuple, Set, NamedTuple, Collection
 
 import copy
 import random
@@ -1118,26 +1118,51 @@ class PDData:
         self.running_headers = _running_headers(self.papers, self.multi_doi_pdf_hashes)
         self.correction_notices = self.get_correction_notices()
 
-    def subset_for_seeds(self, paper_ids: Set[str]) -> "PDData":
+    def subset_for_seeds(
+        self,
+        paper_ids: Collection[str],
+        *,
+        disallow_partners: Optional[Dict[str, Set[str]]] = None,
+        altered_order: Optional[Dict[str, int]] = None,
+    ) -> "PDData":
         """Shallow view sharing preprocessed papers and dataset-wide hygiene sets, scoped to paper_ids' seeds."""
+        paper_id_set = paper_ids if isinstance(paper_ids, (set, frozenset)) else set(paper_ids)
         sub = copy.copy(self)
         cid_map: Dict[int, int] = {}
         scoped_require: Dict[str, int] = {}
-        for pid, cid in self.cluster_seeds_require.items():
-            if pid in paper_ids:
-                new_cid = cid_map.get(cid)
-                if new_cid is None:
-                    new_cid = len(cid_map)
-                    cid_map[cid] = new_cid
-                scoped_require[pid] = new_cid
+        require = self.cluster_seeds_require
+        if require:
+            for pid in paper_ids:
+                cid = require.get(pid)
+                if cid is not None and pid not in scoped_require:
+                    new_cid = cid_map.get(cid)
+                    if new_cid is None:
+                        new_cid = len(cid_map)
+                        cid_map[cid] = new_cid
+                    scoped_require[pid] = new_cid
         sub.cluster_seeds_require = scoped_require
         sub.max_seed_cluster_id = len(cid_map)
-        sub.cluster_seeds_disallow = {
-            (a, b) for a, b in self.cluster_seeds_disallow if a in paper_ids and b in paper_ids
-        }
+        if self.cluster_seeds_disallow:
+            partners = disallow_partners if disallow_partners is not None else self._disallow_partners()
+            scoped_disallow: Set[Tuple[str, str]] = set()
+            for a in paper_id_set:
+                if (ps := partners.get(a)) is not None:
+                    for b in ps:
+                        if b in paper_id_set and (a, b) in self.cluster_seeds_disallow:
+                            scoped_disallow.add((a, b))
+            sub.cluster_seeds_disallow = scoped_disallow
+        else:
+            sub.cluster_seeds_disallow = set()
         sub.__dict__.pop("_disallow_partners_cache", None)
         if self.altered_cluster_papers is not None:
-            sub.altered_cluster_papers = [pid for pid in self.altered_cluster_papers if pid in scoped_require]
+            if not scoped_require or not self.altered_cluster_papers:
+                sub.altered_cluster_papers = []
+            elif altered_order is not None:
+                scoped_altered = [pid for pid in scoped_require if pid in altered_order]
+                scoped_altered.sort(key=altered_order.__getitem__)
+                sub.altered_cluster_papers = scoped_altered
+            else:
+                sub.altered_cluster_papers = [pid for pid in self.altered_cluster_papers if pid in scoped_require]
         return sub
 
     def has_post_cluster_conflict(self, paper_id_1: str, paper_id_2: str) -> bool:

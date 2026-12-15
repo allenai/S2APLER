@@ -206,19 +206,30 @@ class Predictor:
                         key = f"{key}_{suffix}"
                     out[key] = pids
 
+                disallow_partners = dataset._disallow_partners() if dataset.cluster_seeds_disallow else {}
+                altered_order = (
+                    {pid: idx for idx, pid in enumerate(dataset.altered_cluster_papers)}
+                    if dataset.altered_cluster_papers
+                    else None
+                )
+                unseeded_blocks: Dict[str, List[str]] = {}
                 for group_root, bks in grouped_blocks.items():
                     group_pids = [pid for bk in bks for pid in blocks[bk]]
                     if not any(pid in dataset.cluster_seeds_require for pid in group_pids):
                         for bk in bks:
-                            for cid, pids in self.clusterer.predict({bk: blocks[bk]}, dataset)[0].items():
-                                _put_cluster(cid, pids)
+                            unseeded_blocks[bk] = blocks[bk]
                         continue
                     # Shallow-slice the already-built dataset so request-wide container PDFs,
                     # poison-DOI filtering, running headers, and file-backed seeds stay intact.
-                    group_ds = dataset.subset_for_seeds(set(group_pids))
+                    group_ds = dataset.subset_for_seeds(
+                        group_pids, disallow_partners=disallow_partners, altered_order=altered_order
+                    )
                     group_out = self.clusterer.predict_incremental(group_pids, group_ds)
                     for cid, pids in group_out.items():
                         _put_cluster(f"{group_root}_{cid}", pids)
+                if unseeded_blocks:
+                    for cid, pids in self.clusterer.predict(unseeded_blocks, dataset)[0].items():
+                        _put_cluster(cid, pids)
         else:
             out = self.clusterer.predict(blocks, dataset)[0]
         return Prediction(prediction=out)
