@@ -561,30 +561,111 @@ class _AbsWordsSummary:
             self.common_words = self.common_words & words
         if len(words) > self.max_len:
             self.max_len = len(words)
-        return len(self.common_words) >= 25
+        return len(self.common_words) * 20 >= self.max_len * 17
 
     def merge_from(self, other: "_AbsWordsSummary") -> bool:
         if not self.common_words.issubset(other.common_words):
             self.common_words = self.common_words & other.common_words
         if other.max_len > self.max_len:
             self.max_len = other.max_len
-        return len(self.common_words) >= 25
+        return len(self.common_words) * 20 >= self.max_len * 17
 
     def matches_words(self, words: Optional[FrozenSet[str]]) -> bool:
         if words is None:
             return False
         overlap = len(words & self.common_words)
-        if overlap < 25:
-            return False
         denom = len(words) + self.max_len - overlap
         return denom > 0 and (overlap / denom) >= 0.85
 
     def matches_summary(self, other: "_AbsWordsSummary") -> bool:
         overlap = len(self.common_words & other.common_words)
-        if overlap < 25:
-            return False
         denom = self.max_len + other.max_len - overlap
         return denom > 0 and (overlap / denom) >= 0.85
+
+
+def _words_jaccard_ge_85(wa: FrozenSet[str], wb: FrozenSet[str]) -> bool:
+    la, lb = len(wa), len(wb)
+    if (la if la < lb else lb) * 20 < (lb if la < lb else la) * 17:
+        return False
+    inter = len(wa & wb)
+    denom = la + lb - inter
+    return denom > 0 and (inter / denom) >= 0.85
+
+
+class _AbsBitsetTracker:
+    """Bitset tracker for >=0.85 long-abstract exemptions across arbitrary subsets of an index."""
+
+    __slots__ = ("has_abs_mask", "abs_ev", "by_words")
+
+    def __init__(self) -> None:
+        self.has_abs_mask: int = 0
+        self.abs_ev: Optional[_AbsWordsSummary] = None
+        self.by_words: Optional[Dict[FrozenSet[str], int]] = {}
+
+    def add(self, idx: int, abs_words: Optional[FrozenSet[str]]) -> None:
+        if abs_words is None:
+            return
+        bit = 1 << idx
+        was_empty = self.has_abs_mask == 0
+        self.has_abs_mask |= bit
+        if was_empty:
+            self.abs_ev = _AbsWordsSummary(abs_words)
+        elif self.abs_ev is not None and not self.abs_ev.add_words(abs_words):
+            self.abs_ev = None
+        if self.by_words is not None:
+            if abs_words in self.by_words:
+                self.by_words[abs_words] |= bit
+            elif len(self.by_words) < 64:
+                self.by_words[abs_words] = bit
+            else:
+                self.by_words = None
+
+    def merge_shifted(self, other: "_AbsBitsetTracker", shift: int) -> None:
+        if not other.has_abs_mask:
+            return
+        was_empty = self.has_abs_mask == 0
+        self.has_abs_mask |= other.has_abs_mask << shift
+        if was_empty:
+            if other.abs_ev is not None:
+                c = _AbsWordsSummary(other.abs_ev.common_words)
+                c.max_len = other.abs_ev.max_len
+                self.abs_ev = c
+            else:
+                self.abs_ev = None
+        elif self.abs_ev is not None:
+            if other.abs_ev is None or not self.abs_ev.merge_from(other.abs_ev):
+                self.abs_ev = None
+        if self.by_words is not None:
+            if other.by_words is None:
+                self.by_words = None
+            else:
+                for w, omask in other.by_words.items():
+                    shifted = omask << shift
+                    if w in self.by_words:
+                        self.by_words[w] |= shifted
+                    elif len(self.by_words) < 64:
+                        self.by_words[w] = shifted
+                    else:
+                        self.by_words = None
+                        break
+
+    def clear_matches(self, rem: int, abs_words: Optional[FrozenSet[str]]) -> int:
+        if not rem or abs_words is None or not (rem & self.has_abs_mask):
+            return rem
+        if self.abs_ev is not None and self.abs_ev.matches_words(abs_words):
+            return rem & ~self.has_abs_mask
+        if self.by_words is not None:
+            exact = self.by_words.get(abs_words)
+            if exact:
+                rem &= ~exact
+                if not rem:
+                    return 0
+            for w, wmask in self.by_words.items():
+                if (rem & wmask) and _words_jaccard_ge_85(abs_words, w):
+                    rem &= ~wmask
+                    if not rem:
+                        return 0
+        return rem
 
 
 def _idxs_to_mask(idxs: List[int]) -> int:
@@ -710,7 +791,7 @@ def _mask_has_hit(
 class _PubBitsetIndex:
     """Exact bitset index for one strict publisher key: zero caps, zero eviction."""
 
-    __slots__ = ("pids", "all_mask", "strict_mask", "sids", "ev_keys", "reprints", "no_yr_mask", "years", "abs_ev")
+    __slots__ = ("pids", "all_mask", "strict_mask", "sids", "ev_keys", "reprints", "no_yr_mask", "years", "abs_tracker")
 
     def __init__(self) -> None:
         self.pids: List[str] = []
@@ -721,7 +802,7 @@ class _PubBitsetIndex:
         self.reprints = _BitsetMap()
         self.no_yr_mask: int = 0
         self.years = _BitsetMap()
-        self.abs_ev: Optional[_AbsWordsSummary] = None
+        self.abs_tracker = _AbsBitsetTracker()
 
     def add_paper(
         self,
@@ -749,10 +830,7 @@ class _PubBitsetIndex:
                     self.years.add(yr, idx, n)
                 else:
                     self.no_yr_mask |= bit
-        if idx == 0:
-            self.abs_ev = _AbsWordsSummary(abs_words) if abs_words is not None else None
-        elif self.abs_ev is not None and not self.abs_ev.add_words(abs_words):
-            self.abs_ev = None
+        self.abs_tracker.add(idx, abs_words)
 
     @classmethod
     def from_by_sid(cls, by_sid: Dict[str, List[str]], dataset: PDData) -> "_PubBitsetIndex":
@@ -774,9 +852,7 @@ class _PubBitsetIndex:
         self.ev_keys.merge_shifted(other.ev_keys, shift, n)
         self.reprints.merge_shifted(other.reprints, shift, n)
         self.years.merge_shifted(other.years, shift, n)
-        if self.abs_ev is not None:
-            if other.abs_ev is None or not self.abs_ev.merge_from(other.abs_ev):
-                self.abs_ev = None
+        self.abs_tracker.merge_shifted(other.abs_tracker, shift)
 
     def uncovered_mask(
         self,
@@ -787,8 +863,6 @@ class _PubBitsetIndex:
     ) -> int:
         target = self.all_mask if _is_strict_publisher(paper) else self.strict_mask
         if not target:
-            return 0
-        if self.abs_ev is not None and self.abs_ev.matches_words(abs_words):
             return 0
         covered = self.sids.get_mask(sid)
         if covered & target == target:
@@ -806,7 +880,7 @@ class _PubBitsetIndex:
                         yr_ok |= self.years.get_mask(y)
                     rep &= yr_ok
                 covered |= rep
-        return target & ~covered
+        return self.abs_tracker.clear_matches(target & ~covered, abs_words)
 
 
 class _BoilerBitsetIndex:
@@ -826,7 +900,7 @@ class _BoilerBitsetIndex:
         "pmids",
         "has_pdf_mask",
         "pdfs",
-        "abs_ev",
+        "abs_tracker",
     )
 
     def __init__(self) -> None:
@@ -843,7 +917,7 @@ class _BoilerBitsetIndex:
         self.pmids = _BitsetMap()
         self.has_pdf_mask: int = 0
         self.pdfs = _BitsetMap()
-        self.abs_ev: Optional[_AbsWordsSummary] = None
+        self.abs_tracker = _AbsBitsetTracker()
 
     def add_paper(
         self,
@@ -874,10 +948,7 @@ class _BoilerBitsetIndex:
         if paper.pdf_hash:
             self.has_pdf_mask |= bit
             self.pdfs.add(paper.pdf_hash, idx, n)
-        if idx == 0:
-            self.abs_ev = _AbsWordsSummary(abs_words) if abs_words is not None else None
-        elif self.abs_ev is not None and not self.abs_ev.add_words(abs_words):
-            self.abs_ev = None
+        self.abs_tracker.add(idx, abs_words)
 
     @classmethod
     def from_buckets(cls, by_pdf: Dict[Optional[str], _BoilerplateBucket], dataset: PDData) -> "_BoilerBitsetIndex":
@@ -904,9 +975,7 @@ class _BoilerBitsetIndex:
         self.doi_sufs.merge_shifted(other.doi_sufs, shift, n)
         self.pmids.merge_shifted(other.pmids, shift, n)
         self.pdfs.merge_shifted(other.pdfs, shift, n)
-        if self.abs_ev is not None:
-            if other.abs_ev is None or not self.abs_ev.merge_from(other.abs_ev):
-                self.abs_ev = None
+        self.abs_tracker.merge_shifted(other.abs_tracker, shift)
 
     def uncovered_disagrees_mask(
         self,
@@ -915,8 +984,6 @@ class _BoilerBitsetIndex:
         ev_keys: FrozenSet[Tuple[str, str]],
         abs_words: Optional[FrozenSet[str]],
     ) -> int:
-        if self.abs_ev is not None and self.abs_ev.matches_words(abs_words):
-            return 0
         dis = 0
         sur = _surname(paper)
         if sur and self.has_sur_mask:
@@ -943,7 +1010,7 @@ class _BoilerBitsetIndex:
                 return 0
         if ev_keys:
             dis &= ~self.ev_keys.cover_mask(ev_keys, self.all_mask)
-        return dis
+        return self.abs_tracker.clear_matches(dis, abs_words)
 
 
 class _IdBitsetIndex:
@@ -959,7 +1026,7 @@ class _IdBitsetIndex:
         "short_mask",
         "has_yr_mask",
         "years",
-        "abs_ev",
+        "abs_tracker",
     )
 
     def __init__(self) -> None:
@@ -972,7 +1039,7 @@ class _IdBitsetIndex:
         self.short_mask: int = 0
         self.has_yr_mask: int = 0
         self.years = _BitsetMap()
-        self.abs_ev: Optional[_AbsWordsSummary] = None
+        self.abs_tracker = _AbsBitsetTracker()
 
     def add_paper(
         self,
@@ -998,10 +1065,7 @@ class _IdBitsetIndex:
         if yr := _year(paper):
             self.has_yr_mask |= bit
             self.years.add(yr, idx, n)
-        if idx == 0:
-            self.abs_ev = _AbsWordsSummary(abs_words) if abs_words is not None else None
-        elif self.abs_ev is not None and not self.abs_ev.add_words(abs_words):
-            self.abs_ev = None
+        self.abs_tracker.add(idx, abs_words)
 
     @classmethod
     def from_by_val(cls, by_val: Dict[str, List[str]], dataset: PDData) -> "_IdBitsetIndex":
@@ -1024,9 +1088,7 @@ class _IdBitsetIndex:
         self.ev_keys.merge_shifted(other.ev_keys, shift, n)
         self.surnames.merge_shifted(other.surnames, shift, n)
         self.years.merge_shifted(other.years, shift, n)
-        if self.abs_ev is not None:
-            if other.abs_ev is None or not self.abs_ev.merge_from(other.abs_ev):
-                self.abs_ev = None
+        self.abs_tracker.merge_shifted(other.abs_tracker, shift)
 
     def uncovered_disagrees_mask(
         self,
@@ -1035,8 +1097,6 @@ class _IdBitsetIndex:
         ev_keys: FrozenSet[Tuple[str, str]],
         abs_words: Optional[FrozenSet[str]],
     ) -> int:
-        if self.abs_ev is not None and self.abs_ev.matches_words(abs_words):
-            return 0
         diff_id = self.all_mask & ~self.id_vals.get_mask(id_val)
         if not diff_id:
             return 0
@@ -1067,13 +1127,13 @@ class _IdBitsetIndex:
             return 0
         if ev_keys:
             dis &= ~self.ev_keys.cover_mask(ev_keys, self.all_mask)
-        return dis
+        return self.abs_tracker.clear_matches(dis, abs_words)
 
 
 class _HeaderBitsetIndex:
     """Exact bitset index for running-header conflicts on one title."""
 
-    __slots__ = ("pids", "all_mask", "hashes", "surnames", "ev_keys", "abs_ev")
+    __slots__ = ("pids", "all_mask", "hashes", "surnames", "ev_keys", "abs_tracker")
 
     def __init__(self) -> None:
         self.pids: List[str] = []
@@ -1081,7 +1141,7 @@ class _HeaderBitsetIndex:
         self.hashes = _BitsetMap()
         self.surnames = _BitsetMap()
         self.ev_keys = _BitsetMap()
-        self.abs_ev: Optional[_AbsWordsSummary] = None
+        self.abs_tracker = _AbsBitsetTracker()
 
     def add_paper(
         self,
@@ -1100,10 +1160,7 @@ class _HeaderBitsetIndex:
             self.surnames.add(sur, idx, n)
         for k in ev_keys:
             self.ev_keys.add(k, idx, n)
-        if idx == 0:
-            self.abs_ev = _AbsWordsSummary(abs_words) if abs_words is not None else None
-        elif self.abs_ev is not None and not self.abs_ev.add_words(abs_words):
-            self.abs_ev = None
+        self.abs_tracker.add(idx, abs_words)
 
     @classmethod
     def from_by_hash(cls, by_hash: Dict[str, List[str]], dataset: PDData) -> "_HeaderBitsetIndex":
@@ -1122,9 +1179,7 @@ class _HeaderBitsetIndex:
         self.hashes.merge_shifted(other.hashes, shift, n)
         self.surnames.merge_shifted(other.surnames, shift, n)
         self.ev_keys.merge_shifted(other.ev_keys, shift, n)
-        if self.abs_ev is not None:
-            if other.abs_ev is None or not self.abs_ev.merge_from(other.abs_ev):
-                self.abs_ev = None
+        self.abs_tracker.merge_shifted(other.abs_tracker, shift)
 
     def uncovered_disagrees_mask(
         self,
@@ -1133,8 +1188,6 @@ class _HeaderBitsetIndex:
         ev_keys: FrozenSet[Tuple[str, str]],
         abs_words: Optional[FrozenSet[str]],
     ) -> int:
-        if self.abs_ev is not None and self.abs_ev.matches_words(abs_words):
-            return 0
         dis = self.all_mask & ~self.hashes.get_mask(pdf_hash)
         if not dis:
             return 0
@@ -1144,7 +1197,7 @@ class _HeaderBitsetIndex:
                 return 0
         if ev_keys:
             dis &= ~self.ev_keys.cover_mask(ev_keys, self.all_mask)
-        return dis
+        return self.abs_tracker.clear_matches(dis, abs_words)
 
 
 _KEY_COVER_MAX_MULTI = 512

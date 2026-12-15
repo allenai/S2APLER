@@ -3742,3 +3742,64 @@ class TestReviewRegressionFixes:
             assert out == {"0": list(ds.papers)}
             assert calls == 0, f"expected 0 scalar conflict calls for {case}, got {calls}"
             assert dt < 2.0, f"exact bitset index for {case} took {dt:.2f}s"
+
+    def test_near_identical_25_word_abstracts_stay_linear_in_incremental_screening(self):
+        # Astra round-34: 25-word abstracts sharing 24 words (Jaccard 24/26 ~= 0.923 >= 0.85) must
+        # not drop _AbsWordsSummary or fall back to quadratic scalar checks (~1.4s / 159k calls at
+        # 800 papers before fix), including when combined with missing or disjoint seed abstracts.
+        import time
+        from unittest.mock import patch
+
+        base24 = " ".join(f"researchword{j}" for j in range(24))
+        abs_x = " ".join(f"totallydifferent{j}" for j in range(30))
+        n = 800
+        for variant in ("exact", "seed_none_unique_noise", "seed_disjoint_abs"):
+            papers = {}
+            for i in range(n):
+                if variant == "exact":
+                    ab = ("beta" if i % 2 else "alpha") + " " + base24
+                elif variant == "seed_none_unique_noise":
+                    ab = None if i == 0 else (f"noiseword{i} " + base24)
+                else:
+                    ab = abs_x if i == 0 else (("beta" if i % 2 else "alpha") + " " + base24)
+                papers[str(i)] = _paper(
+                    source="Springer",
+                    source_id=str(i),
+                    source_uris=["a", "b"] if i < 2 else ["ab"[i % 2]],
+                    abstract=ab,
+                )
+            ds = PDData(papers, name=f"r34_{variant}", mode="inference", cluster_seeds={"0": {"1": "require"}})
+            clusterer = Clusterer(FeaturizationInfo(), None, n_jobs=1)
+            orig = ds.has_post_cluster_conflict
+            calls = 0
+
+            def counting(*args, **kwargs):
+                nonlocal calls
+                calls += 1
+                return orig(*args, **kwargs)
+
+            t0 = time.perf_counter()
+            with patch.object(ds, "has_post_cluster_conflict", side_effect=counting):
+                out = clusterer.predict_incremental(list(ds.papers), ds)
+            dt = time.perf_counter() - t0
+            assert out == {"0": list(ds.papers)}
+            assert calls == 0, f"expected 0 scalar calls for {variant}, got {calls}"
+            assert dt < 1.5, f"25-word abstract screening ({variant}) took {dt:.2f}s"
+
+        # 25-word abstract with only 20 shared words (Jaccard 20/30 < 0.85) must still split.
+        base20 = " ".join(f"researchword{j}" for j in range(20))
+        abs_low = " ".join(f"otherword{j}" for j in range(5)) + " " + base20
+        ds_split = PDData(
+            {
+                "0": _paper(source="Springer", source_id="s0", source_uris=["a"], abstract="alpha " + base24),
+                "1": _paper(source="Springer", source_id="s1", source_uris=["b"], abstract="beta " + base24),
+                "2": _paper(source="Springer", source_id="s2", source_uris=[], abstract=abs_low),
+            },
+            name="r34_split",
+            mode="inference",
+            cluster_seeds={"0": {"1": "require"}},
+        )
+        c_split = Clusterer(FeaturizationInfo(), _ConstantClassifier(0.1), n_jobs=1)
+        c_split.set_params({"eps": 0.5})
+        out_split = c_split.predict_incremental(["0", "1", "2"], ds_split)
+        assert {frozenset(v) for v in out_split.values()} == {frozenset({"0", "1"}), frozenset({"2"})}
