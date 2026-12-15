@@ -704,6 +704,27 @@ class _BucketEvidence:
                 self.abs_summary = None
         return self.keys is not None or self.abs_summary is not None
 
+    def add_paper_if_compatible(self, ev_keys: FrozenSet[Tuple[str, str]], abs_words: Optional[FrozenSet[str]]) -> bool:
+        if self.keys is not None and not self.keys.isdisjoint(ev_keys):
+            if not self.keys.issubset(ev_keys):
+                self.keys = self.keys & ev_keys
+            if self.abs_summary is not None and not self.abs_summary.add_words(abs_words):
+                self.abs_summary = None
+            return True
+        if self.abs_summary is not None and abs_words is not None and self.abs_summary.matches_words(abs_words):
+            new_common = (
+                self.abs_summary.common_words
+                if self.abs_summary.common_words.issubset(abs_words)
+                else (self.abs_summary.common_words & abs_words)
+            )
+            if len(new_common) >= 25:
+                self.keys = None
+                self.abs_summary.common_words = new_common
+                if len(abs_words) > self.abs_summary.max_len:
+                    self.abs_summary.max_len = len(abs_words)
+                return True
+        return False
+
     def exempts_paper(self, ev_keys: FrozenSet[Tuple[str, str]], abs_words: Optional[FrozenSet[str]]) -> bool:
         if self.keys is not None and not self.keys.isdisjoint(ev_keys):
             return True
@@ -736,6 +757,7 @@ class _GroupConflictIndex:
         "pub_by_key",
         "pub_sid_ev",
         "pub_ev",
+        "pub_ev_cover",
         "pub_reprint",
         "strict_pub_keys",
         "doi_by_suffix",
@@ -762,6 +784,7 @@ class _GroupConflictIndex:
         self.pub_by_key: Optional[Dict[str, Dict[str, List[str]]]] = None
         self.pub_sid_ev: Optional[Dict[str, Dict[str, Optional[_BucketEvidence]]]] = None
         self.pub_ev: Optional[Dict[str, Optional[_BucketEvidence]]] = None
+        self.pub_ev_cover: Optional[Dict[str, Optional[List[_BucketEvidence]]]] = None
         self.pub_reprint: Optional[Dict[str, Optional[_PubReprintSummary]]] = None
         self.strict_pub_keys: Optional[Set[str]] = None
         self.doi_by_suffix: Optional[Dict[str, List[str]]] = None
@@ -854,32 +877,48 @@ class _GroupConflictIndex:
                         self.pub_reprint[key] = _PubReprintSummary.from_paper(paper)
                     else:
                         if sid not in by_sid:
-                            if len(by_sid) == 1:
-                                first_sid = next(iter(by_sid))
+                            by_sid[sid] = [pid]
+                        else:
+                            sid_pids = by_sid[sid]
+                            if len(sid_pids) == 1:
+                                first_paper = dataset.papers[sid_pids[0]]
+                                first_ev = _BucketEvidence.from_paper(
+                                    _exact_evidence_keys(first_paper), _long_abstract_words(first_paper)
+                                )
+                                if first_ev is not None:
+                                    ek, aw = _get_ev()
+                                    if not first_ev.add_paper(ek, aw):
+                                        first_ev = None
                                 if self.pub_sid_ev is None:
                                     self.pub_sid_ev = {}
-                                first_ev = self.pub_ev[key]
-                                self.pub_sid_ev[key] = {first_sid: first_ev.copy() if first_ev is not None else None}
-                            by_sid[sid] = [pid]
-                            if self.pub_sid_ev is not None and key in self.pub_sid_ev:
-                                if len(by_sid) > 32:
-                                    self.pub_sid_ev.pop(key, None)
-                                else:
-                                    ek, aw = _get_ev()
-                                    self.pub_sid_ev[key][sid] = _BucketEvidence.from_paper(ek, aw)
-                        else:
-                            by_sid[sid].append(pid)
-                            if self.pub_sid_ev is not None and key in self.pub_sid_ev:
+                                self.pub_sid_ev.setdefault(key, {})[sid] = first_ev
+                            elif self.pub_sid_ev is not None and key in self.pub_sid_ev and sid in self.pub_sid_ev[key]:
                                 cur_sev = self.pub_sid_ev[key][sid]
                                 if cur_sev is not None:
                                     ek, aw = _get_ev()
                                     if not cur_sev.add_paper(ek, aw):
                                         self.pub_sid_ev[key][sid] = None
+                            sid_pids.append(pid)
                         cur_ev = self.pub_ev[key]
                         if cur_ev is not None:
                             ek, aw = _get_ev()
-                            if not cur_ev.add_paper(ek, aw):
+                            if not cur_ev.add_paper_if_compatible(ek, aw):
+                                prev_ev = cur_ev
                                 self.pub_ev[key] = None
+                                p_ev = _BucketEvidence.from_paper(ek, aw)
+                                if self.pub_ev_cover is None:
+                                    self.pub_ev_cover = {}
+                                self.pub_ev_cover[key] = [prev_ev, p_ev] if p_ev is not None else None
+                        elif self.pub_ev_cover is not None:
+                            cover = self.pub_ev_cover.get(key)
+                            if cover is not None:
+                                ek, aw = _get_ev()
+                                if not any(g.add_paper_if_compatible(ek, aw) for g in cover):
+                                    p_ev = _BucketEvidence.from_paper(ek, aw)
+                                    if p_ev is not None and len(cover) < 4:
+                                        cover.append(p_ev)
+                                    else:
+                                        self.pub_ev_cover[key] = None
                         cur_rep = self.pub_reprint[key]
                         if cur_rep is not None and not cur_rep.add_paper(paper):
                             self.pub_reprint[key] = None
@@ -977,6 +1016,7 @@ class _GroupConflictIndex:
                 self.pub_by_key = other.pub_by_key
                 self.pub_sid_ev = other.pub_sid_ev
                 self.pub_ev = other.pub_ev
+                self.pub_ev_cover = other.pub_ev_cover
                 self.pub_reprint = other.pub_reprint
             else:
                 assert (
@@ -993,51 +1033,78 @@ class _GroupConflictIndex:
                                 self.pub_sid_ev = {}
                             self.pub_sid_ev[key] = other.pub_sid_ev[key]
                         self.pub_ev[key] = other.pub_ev.get(key)
+                        if other.pub_ev_cover is not None and key in other.pub_ev_cover:
+                            if self.pub_ev_cover is None:
+                                self.pub_ev_cover = {}
+                            self.pub_ev_cover[key] = other.pub_ev_cover[key]
                         self.pub_reprint[key] = other.pub_reprint.get(key)
                     else:
                         dest_by_sid = self.pub_by_key[key]
-                        will_multi = (
-                            len(dest_by_sid) > 1 or len(oth_by_sid) > 1 or dest_by_sid.keys() != oth_by_sid.keys()
-                        )
-                        too_many_sids = len(dest_by_sid) + len(oth_by_sid) > 32
-                        if will_multi and not too_many_sids:
-                            if self.pub_sid_ev is None:
-                                self.pub_sid_ev = {}
-                            if key not in self.pub_sid_ev and len(dest_by_sid) == 1:
-                                first_sid = next(iter(dest_by_sid))
-                                first_ev = self.pub_ev[key]
-                                self.pub_sid_ev[key] = {first_sid: first_ev.copy() if first_ev is not None else None}
-                            dest_sevs = self.pub_sid_ev.get(key)
-                            oth_sevs = other.pub_sid_ev.get(key) if other.pub_sid_ev is not None else None
-                            for sid, pids in oth_by_sid.items():
-                                oth_sev = (
-                                    oth_sevs.get(sid)
-                                    if oth_sevs is not None
+                        dest_sevs = self.pub_sid_ev.get(key) if self.pub_sid_ev is not None else None
+                        oth_sevs = other.pub_sid_ev.get(key) if other.pub_sid_ev is not None else None
+                        for sid, pids in oth_by_sid.items():
+                            if sid not in dest_by_sid:
+                                dest_by_sid[sid] = pids
+                                if oth_sevs is not None and sid in oth_sevs:
+                                    if self.pub_sid_ev is None:
+                                        self.pub_sid_ev = {}
+                                    if dest_sevs is None:
+                                        dest_sevs = self.pub_sid_ev.setdefault(key, {})
+                                    dest_sevs[sid] = oth_sevs[sid]
+                            else:
+                                d_ev = (
+                                    dest_sevs[sid]
+                                    if (dest_sevs is not None and sid in dest_sevs)
+                                    else (self.pub_ev.get(key) if len(dest_by_sid) == 1 else None)
+                                )
+                                o_ev = (
+                                    oth_sevs[sid]
+                                    if (oth_sevs is not None and sid in oth_sevs)
                                     else (other.pub_ev.get(key) if len(oth_by_sid) == 1 else None)
                                 )
-                                if sid not in dest_by_sid:
-                                    dest_by_sid[sid] = pids
-                                    if dest_sevs is not None:
-                                        dest_sevs[sid] = oth_sev.copy() if oth_sev is not None else None
+                                dest_by_sid[sid].extend(pids)
+                                if self.pub_sid_ev is None:
+                                    self.pub_sid_ev = {}
+                                if dest_sevs is None:
+                                    dest_sevs = self.pub_sid_ev.setdefault(key, {})
+                                if d_ev is not None and o_ev is not None:
+                                    merged_sev = d_ev.copy()
+                                    dest_sevs[sid] = merged_sev if merged_sev.merge_from(o_ev) else None
                                 else:
-                                    dest_by_sid[sid].extend(pids)
-                                    if dest_sevs is not None:
-                                        cur_sev = dest_sevs.get(sid)
-                                        if cur_sev is not None and not cur_sev.merge_from(oth_sev):
-                                            dest_sevs[sid] = None
-                            if len(dest_by_sid) > 32:
-                                self.pub_sid_ev.pop(key, None)
-                        else:
-                            if self.pub_sid_ev is not None and too_many_sids:
-                                self.pub_sid_ev.pop(key, None)
-                            for sid, pids in oth_by_sid.items():
-                                if sid not in dest_by_sid:
-                                    dest_by_sid[sid] = pids
-                                else:
-                                    dest_by_sid[sid].extend(pids)
+                                    dest_sevs[sid] = None
                         cur_ev = self.pub_ev[key]
-                        if cur_ev is not None and not cur_ev.merge_from(other.pub_ev.get(key)):
+                        oth_ev = other.pub_ev.get(key)
+                        self_cover: Optional[List[_BucketEvidence]] = (
+                            [cur_ev]
+                            if cur_ev is not None
+                            else (self.pub_ev_cover.get(key) if self.pub_ev_cover is not None else None)
+                        )
+                        oth_cover: Optional[List[_BucketEvidence]] = (
+                            [oth_ev]
+                            if oth_ev is not None
+                            else (other.pub_ev_cover.get(key) if other.pub_ev_cover is not None else None)
+                        )
+                        if cur_ev is not None and oth_ev is not None:
+                            merged_ev = cur_ev.copy()
+                            if merged_ev.merge_from(oth_ev):
+                                self.pub_ev[key] = merged_ev
+                            else:
+                                self.pub_ev[key] = None
+                                if self.pub_ev_cover is None:
+                                    self.pub_ev_cover = {}
+                                self.pub_ev_cover[key] = [cur_ev, oth_ev]
+                        else:
                             self.pub_ev[key] = None
+                            if (
+                                self_cover is not None
+                                and oth_cover is not None
+                                and len(self_cover) + len(oth_cover) <= 4
+                            ):
+                                if self.pub_ev_cover is None:
+                                    self.pub_ev_cover = {}
+                                self.pub_ev_cover[key] = self_cover + oth_cover
+                            elif self.pub_ev_cover is not None:
+                                self.pub_ev_cover[key] = None
                         cur_rep = self.pub_reprint[key]
                         oth_rep = other.pub_reprint.get(key)
                         if cur_rep is not None:
@@ -1184,9 +1251,12 @@ class _GroupConflictIndex:
                     by_sid = self.pub_by_key[key]
                     if len(by_sid) > 1 or sid not in by_sid:
                         pub_rep = self.pub_reprint.get(key)
+                        pub_cover = self.pub_ev_cover.get(key) if self.pub_ev_cover is not None else None
                         if pub_rep is not None and pub_rep.exempts_paper(paper):
                             pass
                         elif _exempt_by(self.pub_ev.get(key)):
+                            pass
+                        elif pub_cover is not None and all(_exempt_by(g) for g in pub_cover):
                             pass
                         else:
                             sid_evs = self.pub_sid_ev.get(key) if self.pub_sid_ev is not None else None
@@ -1290,14 +1360,26 @@ class _GroupConflictIndex:
                         ev_b = b.pub_ev.get(key)
                         if ev_a is not None and ev_a.exempts_bucket(ev_b):
                             continue
+                        cov_a = (
+                            [ev_a]
+                            if ev_a is not None
+                            else (a.pub_ev_cover.get(key) if a.pub_ev_cover is not None else None)
+                        )
+                        cov_b = (
+                            [ev_b]
+                            if ev_b is not None
+                            else (b.pub_ev_cover.get(key) if b.pub_ev_cover is not None else None)
+                        )
+                        if cov_a and cov_b and all(ga.exempts_bucket(gb) for ga in cov_a for gb in cov_b):
+                            continue
                         sev_a = a.pub_sid_ev.get(key) if a.pub_sid_ev is not None else None
                         sev_b = b.pub_sid_ev.get(key) if b.pub_sid_ev is not None else None
                         for sid_a, pids_a in by_a.items():
-                            eva = sev_a.get(sid_a) if sev_a is not None else ev_a
+                            eva = sev_a.get(sid_a) if (sev_a is not None and sid_a in sev_a) else ev_a
                             for sid_b, pids_b in by_b.items():
                                 if sid_a == sid_b:
                                     continue
-                                evb = sev_b.get(sid_b) if sev_b is not None else ev_b
+                                evb = sev_b.get(sid_b) if (sev_b is not None and sid_b in sev_b) else ev_b
                                 if eva is not None and eva.exempts_bucket(evb):
                                     continue
                                 if _lists_conflict(pids_a, pids_b):
@@ -3091,11 +3173,14 @@ def _augmented_cluster_conflict_mask(
             owner_gid_list[local_idx] = gid
 
     extra_null_pids: List[str] = []
-    for cid in cids_with_nulls:
+    null_comp_ranges: List[Tuple[int, int]] = []
+    for cid in sorted(cids_with_nulls, key=lambda c: len(must_link_ctx.comp_nulls[c])):
         gid = cid_to_gid[cid]
+        start = m + len(extra_null_pids)
         for npid in must_link_ctx.comp_nulls[cid]:
             extra_null_pids.append(npid)
             owner_gid_list.append(gid)
+        null_comp_ranges.append((start, m + len(extra_null_pids)))
 
     aug_pids = member_pids + extra_null_pids
     total_m = len(aug_pids)
@@ -3233,24 +3318,67 @@ def _augmented_cluster_conflict_mask(
         if cm.any():
             _project_hits(i_c[cm], j_c[cm])
 
-    if len(cids_with_nulls) >= 2:
-        u = total_m - m
-        chunk_ni = max(1, max_chunk // max(1, u))
-        for i0 in range(m, total_m, chunk_ni):
-            i1 = min(total_m, i0 + chunk_ni)
-            ni = i1 - i0
-            chunk_nj = max(1, max_chunk // max(1, ni))
-            for j0 in range(i0, total_m, chunk_nj):
-                j1 = min(total_m, j0 + chunk_nj)
-                i_c = np.repeat(np.arange(i0, i1, dtype=np.int32), j1 - j0)
-                j_c = np.tile(np.arange(j0, j1, dtype=np.int32), ni)
-                upper = j_c > i_c
-                if not upper.any():
-                    continue
-                i_c, j_c = i_c[upper], j_c[upper]
-                cm = prep.eval_pairs(i_c, j_c, _uri_ev_for(i_c, j_c))
-                if cm.any():
-                    _project_hits(i_c[cm], j_c[cm])
+    if len(null_comp_ranges) >= 2:
+
+        def _eval_null_rect(r0: int, r1: int, c0: int, c1: int) -> None:
+            nr = r1 - r0
+            nc = c1 - c0
+            if nr <= 0 or nc <= 0:
+                return
+            step_r = max(1, max_chunk // max(1, min(nc, max_chunk)))
+            for i0 in range(r0, r1, step_r):
+                i1 = min(r1, i0 + step_r)
+                ni = i1 - i0
+                step_c = max(1, max_chunk // max(1, ni))
+                for j0 in range(c0, c1, step_c):
+                    j1 = min(c1, j0 + step_c)
+                    i_c = np.repeat(np.arange(i0, i1, dtype=np.int32), j1 - j0)
+                    j_c = np.tile(np.arange(j0, j1, dtype=np.int32), ni)
+                    cm = prep.eval_pairs(i_c, j_c, _uri_ev_for(i_c, j_c))
+                    if cm.any():
+                        _project_hits(i_c[cm], j_c[cm])
+
+        # Evaluate only strictly cross-component extra-null pairs: group consecutive small components
+        # (< 64) for vectorized upper-triangle chunks, and emit exact cross-component rectangles for
+        # large components so uneven sizes (e.g. 1 vs 7,999) never evaluate intra-component pairs.
+        idx_r = 0
+        n_ranges = len(null_comp_ranges)
+        while idx_r < n_ranges:
+            s_r, e_r = null_comp_ranges[idx_r]
+            if (e_r - s_r) >= 64:
+                if e_r < total_m:
+                    _eval_null_rect(s_r, e_r, e_r, total_m)
+                idx_r += 1
+            else:
+                run_start = s_r
+                run_ranges: List[Tuple[int, int]] = []
+                while idx_r < n_ranges and (null_comp_ranges[idx_r][1] - null_comp_ranges[idx_r][0]) < 64:
+                    run_ranges.append(null_comp_ranges[idx_r])
+                    idx_r += 1
+                run_end = run_ranges[-1][1]
+                if run_end < total_m:
+                    _eval_null_rect(run_start, run_end, run_end, total_m)
+                if len(run_ranges) >= 2:
+                    run_len = run_end - run_start
+                    comp_end = np.empty(run_len, dtype=np.int32)
+                    for rs, re in run_ranges:
+                        comp_end[rs - run_start : re - run_start] = re
+                    chunk_ni = max(1, max_chunk // max(1, run_len))
+                    for i0 in range(run_start, run_end, chunk_ni):
+                        i1 = min(run_end, i0 + chunk_ni)
+                        ni = i1 - i0
+                        chunk_nj = max(1, max_chunk // max(1, ni))
+                        for j0 in range(i0, run_end, chunk_nj):
+                            j1 = min(run_end, j0 + chunk_nj)
+                            i_c = np.repeat(np.arange(i0, i1, dtype=np.int32), j1 - j0)
+                            j_c = np.tile(np.arange(j0, j1, dtype=np.int32), ni)
+                            cross = j_c >= comp_end[i_c - run_start]
+                            if not cross.any():
+                                continue
+                            i_c, j_c = i_c[cross], j_c[cross]
+                            cm = prep.eval_pairs(i_c, j_c, _uri_ev_for(i_c, j_c))
+                            if cm.any():
+                                _project_hits(i_c[cm], j_c[cm])
 
     if conflict_mask is None or not conflict_mask.any():
         return None
