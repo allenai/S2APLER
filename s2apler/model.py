@@ -746,6 +746,120 @@ class _BucketEvidence:
         return False
 
 
+class _PubExemptGroup:
+    """Combined O(1) work-evidence + reprint exemption summary for one publisher subset."""
+
+    __slots__ = ("ev", "reprint")
+
+    def __init__(self, ev: Optional[_BucketEvidence], reprint: Optional[_PubReprintSummary]) -> None:
+        self.ev = ev
+        self.reprint = reprint
+
+    @classmethod
+    def from_paper(
+        cls,
+        paper: Paper,
+        ev_keys: FrozenSet[Tuple[str, str]],
+        abs_words: Optional[FrozenSet[str]],
+    ) -> Optional["_PubExemptGroup"]:
+        ev = _BucketEvidence.from_paper(ev_keys, abs_words)
+        rep = _PubReprintSummary.from_paper(paper)
+        return cls(ev, rep) if (ev is not None or rep is not None) else None
+
+    def copy(self) -> "_PubExemptGroup":
+        ev = self.ev.copy() if self.ev is not None else None
+        rep = (
+            _PubReprintSummary(self.reprint.title, self.reprint.surname, self.reprint.is_short, 0)
+            if self.reprint is not None
+            else None
+        )
+        if rep is not None and self.reprint is not None:
+            rep.min_year = self.reprint.min_year
+            rep.max_year = self.reprint.max_year
+        return _PubExemptGroup(ev, rep)
+
+    def _ev_would_survive(self, ev_keys: FrozenSet[Tuple[str, str]], abs_words: Optional[FrozenSet[str]]) -> bool:
+        if self.ev is None:
+            return False
+        if self.ev.keys is not None and not self.ev.keys.isdisjoint(ev_keys):
+            return True
+        if self.ev.abs_summary is not None and abs_words is not None and self.ev.abs_summary.matches_words(abs_words):
+            return True
+        return False
+
+    def _rep_would_survive(self, paper: Paper) -> bool:
+        if self.reprint is None:
+            return False
+        if paper.title != self.reprint.title or _surname(paper) != self.reprint.surname:
+            return False
+        if self.reprint.is_short and self.reprint.max_year > 0:
+            yr = _year(paper)
+            if yr > 0 and (abs(yr - self.reprint.min_year) >= 3 or abs(yr - self.reprint.max_year) >= 3):
+                return False
+        return True
+
+    def add_paper_if_compatible(
+        self,
+        paper: Paper,
+        ev_keys: FrozenSet[Tuple[str, str]],
+        abs_words: Optional[FrozenSet[str]],
+    ) -> bool:
+        ev_ok = self._ev_would_survive(ev_keys, abs_words)
+        rep_ok = self._rep_would_survive(paper)
+        if not (ev_ok or rep_ok):
+            return False
+        if ev_ok:
+            assert self.ev is not None
+            if not self.ev.add_paper(ev_keys, abs_words):
+                self.ev = None
+        else:
+            self.ev = None
+        if rep_ok:
+            assert self.reprint is not None
+            if not self.reprint.add_paper(paper):
+                self.reprint = None
+        else:
+            self.reprint = None
+        return self.ev is not None or self.reprint is not None
+
+    def merge_if_compatible(self, other: "_PubExemptGroup") -> bool:
+        ev_ok = (
+            self.ev is not None
+            and other.ev is not None
+            and (
+                (self.ev.keys is not None and other.ev.keys is not None and not self.ev.keys.isdisjoint(other.ev.keys))
+                or (
+                    self.ev.abs_summary is not None
+                    and other.ev.abs_summary is not None
+                    and self.ev.abs_summary.matches_summary(other.ev.abs_summary)
+                )
+            )
+        )
+        rep_ok = self.reprint is not None and other.reprint is not None and self.reprint.exempts_summary(other.reprint)
+        if not (ev_ok or rep_ok):
+            return False
+        if ev_ok:
+            assert self.ev is not None
+            if not self.ev.merge_from(other.ev):
+                self.ev = None
+        else:
+            self.ev = None
+        if rep_ok:
+            assert self.reprint is not None and other.reprint is not None
+            if not self.reprint.merge_from(other.reprint):
+                self.reprint = None
+        else:
+            self.reprint = None
+        return self.ev is not None or self.reprint is not None
+
+    def exempts_group(self, other: "_PubExemptGroup") -> bool:
+        if self.reprint is not None and other.reprint is not None and self.reprint.exempts_summary(other.reprint):
+            return True
+        if self.ev is not None and self.ev.exempts_bucket(other.ev):
+            return True
+        return False
+
+
 class _GroupConflictIndex:
     """Per-cluster O(1) conflict-screening index with lazy slots so inert singletons stay tiny."""
 
@@ -756,9 +870,7 @@ class _GroupConflictIndex:
         "group_ev",
         "pub_by_key",
         "pub_sid_ev",
-        "pub_ev",
-        "pub_ev_cover",
-        "pub_reprint",
+        "pub_exempt",
         "strict_pub_keys",
         "doi_by_suffix",
         "doi_meta",
@@ -783,9 +895,7 @@ class _GroupConflictIndex:
         self.group_ev: Optional[_BucketEvidence] = None
         self.pub_by_key: Optional[Dict[str, Dict[str, List[str]]]] = None
         self.pub_sid_ev: Optional[Dict[str, Dict[str, Optional[_BucketEvidence]]]] = None
-        self.pub_ev: Optional[Dict[str, Optional[_BucketEvidence]]] = None
-        self.pub_ev_cover: Optional[Dict[str, Optional[List[_BucketEvidence]]]] = None
-        self.pub_reprint: Optional[Dict[str, Optional[_PubReprintSummary]]] = None
+        self.pub_exempt: Optional[Dict[str, Optional[List[_PubExemptGroup]]]] = None
         self.strict_pub_keys: Optional[Set[str]] = None
         self.doi_by_suffix: Optional[Dict[str, List[str]]] = None
         self.doi_meta: Optional[_IdCorroborationMeta] = None
@@ -865,16 +975,15 @@ class _GroupConflictIndex:
                 if key:
                     if self.pub_by_key is None:
                         self.pub_by_key = {}
-                        self.pub_ev = {}
-                        self.pub_reprint = {}
-                    assert self.pub_ev is not None and self.pub_reprint is not None
+                        self.pub_exempt = {}
+                    assert self.pub_exempt is not None
                     is_new_pub = key not in self.pub_by_key
                     by_sid = self.pub_by_key.setdefault(key, {})
                     if is_new_pub:
                         by_sid[sid] = [pid]
                         ek, aw = _get_ev()
-                        self.pub_ev[key] = _BucketEvidence.from_paper(ek, aw)
-                        self.pub_reprint[key] = _PubReprintSummary.from_paper(paper)
+                        g0 = _PubExemptGroup.from_paper(paper, ek, aw)
+                        self.pub_exempt[key] = [g0] if g0 is not None else None
                     else:
                         if sid not in by_sid:
                             by_sid[sid] = [pid]
@@ -899,29 +1008,15 @@ class _GroupConflictIndex:
                                     if not cur_sev.add_paper(ek, aw):
                                         self.pub_sid_ev[key][sid] = None
                             sid_pids.append(pid)
-                        cur_ev = self.pub_ev[key]
-                        if cur_ev is not None:
+                        cover = self.pub_exempt[key]
+                        if cover is not None:
                             ek, aw = _get_ev()
-                            if not cur_ev.add_paper_if_compatible(ek, aw):
-                                prev_ev = cur_ev
-                                self.pub_ev[key] = None
-                                p_ev = _BucketEvidence.from_paper(ek, aw)
-                                if self.pub_ev_cover is None:
-                                    self.pub_ev_cover = {}
-                                self.pub_ev_cover[key] = [prev_ev, p_ev] if p_ev is not None else None
-                        elif self.pub_ev_cover is not None:
-                            cover = self.pub_ev_cover.get(key)
-                            if cover is not None:
-                                ek, aw = _get_ev()
-                                if not any(g.add_paper_if_compatible(ek, aw) for g in cover):
-                                    p_ev = _BucketEvidence.from_paper(ek, aw)
-                                    if p_ev is not None and len(cover) < 4:
-                                        cover.append(p_ev)
-                                    else:
-                                        self.pub_ev_cover[key] = None
-                        cur_rep = self.pub_reprint[key]
-                        if cur_rep is not None and not cur_rep.add_paper(paper):
-                            self.pub_reprint[key] = None
+                            if not any(g.add_paper_if_compatible(paper, ek, aw) for g in cover):
+                                g_new = _PubExemptGroup.from_paper(paper, ek, aw)
+                                if g_new is not None and len(cover) < 4:
+                                    cover.append(g_new)
+                                else:
+                                    self.pub_exempt[key] = None
                     if _is_strict_publisher(paper):
                         if self.strict_pub_keys is None:
                             self.strict_pub_keys = set()
@@ -1015,16 +1110,9 @@ class _GroupConflictIndex:
             if self.pub_by_key is None:
                 self.pub_by_key = other.pub_by_key
                 self.pub_sid_ev = other.pub_sid_ev
-                self.pub_ev = other.pub_ev
-                self.pub_ev_cover = other.pub_ev_cover
-                self.pub_reprint = other.pub_reprint
+                self.pub_exempt = other.pub_exempt
             else:
-                assert (
-                    self.pub_ev is not None
-                    and other.pub_ev is not None
-                    and self.pub_reprint is not None
-                    and other.pub_reprint is not None
-                )
+                assert self.pub_exempt is not None and other.pub_exempt is not None
                 for key, oth_by_sid in other.pub_by_key.items():
                     if key not in self.pub_by_key:
                         self.pub_by_key[key] = oth_by_sid
@@ -1032,16 +1120,19 @@ class _GroupConflictIndex:
                             if self.pub_sid_ev is None:
                                 self.pub_sid_ev = {}
                             self.pub_sid_ev[key] = other.pub_sid_ev[key]
-                        self.pub_ev[key] = other.pub_ev.get(key)
-                        if other.pub_ev_cover is not None and key in other.pub_ev_cover:
-                            if self.pub_ev_cover is None:
-                                self.pub_ev_cover = {}
-                            self.pub_ev_cover[key] = other.pub_ev_cover[key]
-                        self.pub_reprint[key] = other.pub_reprint.get(key)
+                        self.pub_exempt[key] = other.pub_exempt.get(key)
                     else:
                         dest_by_sid = self.pub_by_key[key]
                         dest_sevs = self.pub_sid_ev.get(key) if self.pub_sid_ev is not None else None
                         oth_sevs = other.pub_sid_ev.get(key) if other.pub_sid_ev is not None else None
+                        dest_cov = self.pub_exempt.get(key)
+                        oth_cov = other.pub_exempt.get(key)
+                        dest_single_ev = (
+                            dest_cov[0].ev if (len(dest_by_sid) == 1 and dest_cov and len(dest_cov) == 1) else None
+                        )
+                        oth_single_ev = (
+                            oth_cov[0].ev if (len(oth_by_sid) == 1 and oth_cov and len(oth_cov) == 1) else None
+                        )
                         for sid, pids in oth_by_sid.items():
                             if sid not in dest_by_sid:
                                 dest_by_sid[sid] = pids
@@ -1053,15 +1144,9 @@ class _GroupConflictIndex:
                                     dest_sevs[sid] = oth_sevs[sid]
                             else:
                                 d_ev = (
-                                    dest_sevs[sid]
-                                    if (dest_sevs is not None and sid in dest_sevs)
-                                    else (self.pub_ev.get(key) if len(dest_by_sid) == 1 else None)
+                                    dest_sevs[sid] if (dest_sevs is not None and sid in dest_sevs) else dest_single_ev
                                 )
-                                o_ev = (
-                                    oth_sevs[sid]
-                                    if (oth_sevs is not None and sid in oth_sevs)
-                                    else (other.pub_ev.get(key) if len(oth_by_sid) == 1 else None)
-                                )
+                                o_ev = oth_sevs[sid] if (oth_sevs is not None and sid in oth_sevs) else oth_single_ev
                                 dest_by_sid[sid].extend(pids)
                                 if self.pub_sid_ev is None:
                                     self.pub_sid_ev = {}
@@ -1072,44 +1157,16 @@ class _GroupConflictIndex:
                                     dest_sevs[sid] = merged_sev if merged_sev.merge_from(o_ev) else None
                                 else:
                                     dest_sevs[sid] = None
-                        cur_ev = self.pub_ev[key]
-                        oth_ev = other.pub_ev.get(key)
-                        self_cover: Optional[List[_BucketEvidence]] = (
-                            [cur_ev]
-                            if cur_ev is not None
-                            else (self.pub_ev_cover.get(key) if self.pub_ev_cover is not None else None)
-                        )
-                        oth_cover: Optional[List[_BucketEvidence]] = (
-                            [oth_ev]
-                            if oth_ev is not None
-                            else (other.pub_ev_cover.get(key) if other.pub_ev_cover is not None else None)
-                        )
-                        if cur_ev is not None and oth_ev is not None:
-                            merged_ev = cur_ev.copy()
-                            if merged_ev.merge_from(oth_ev):
-                                self.pub_ev[key] = merged_ev
-                            else:
-                                self.pub_ev[key] = None
-                                if self.pub_ev_cover is None:
-                                    self.pub_ev_cover = {}
-                                self.pub_ev_cover[key] = [cur_ev, oth_ev]
+                        if dest_cov is None or oth_cov is None:
+                            self.pub_exempt[key] = None
                         else:
-                            self.pub_ev[key] = None
-                            if (
-                                self_cover is not None
-                                and oth_cover is not None
-                                and len(self_cover) + len(oth_cover) <= 4
-                            ):
-                                if self.pub_ev_cover is None:
-                                    self.pub_ev_cover = {}
-                                self.pub_ev_cover[key] = self_cover + oth_cover
-                            elif self.pub_ev_cover is not None:
-                                self.pub_ev_cover[key] = None
-                        cur_rep = self.pub_reprint[key]
-                        oth_rep = other.pub_reprint.get(key)
-                        if cur_rep is not None:
-                            if oth_rep is None or not cur_rep.merge_from(oth_rep):
-                                self.pub_reprint[key] = None
+                            for og in oth_cov:
+                                if not any(dg.merge_if_compatible(og) for dg in dest_cov):
+                                    if len(dest_cov) < 4:
+                                        dest_cov.append(og.copy())
+                                    else:
+                                        self.pub_exempt[key] = None
+                                        break
         if other.strict_pub_keys:
             if self.strict_pub_keys is None:
                 self.strict_pub_keys = set(other.strict_pub_keys)
@@ -1247,16 +1304,14 @@ class _GroupConflictIndex:
                         or (self.strict_pub_keys is not None and key in self.strict_pub_keys)
                     )
                 ):
-                    assert self.pub_ev is not None and self.pub_reprint is not None
+                    assert self.pub_exempt is not None
                     by_sid = self.pub_by_key[key]
                     if len(by_sid) > 1 or sid not in by_sid:
-                        pub_rep = self.pub_reprint.get(key)
-                        pub_cover = self.pub_ev_cover.get(key) if self.pub_ev_cover is not None else None
-                        if pub_rep is not None and pub_rep.exempts_paper(paper):
-                            pass
-                        elif _exempt_by(self.pub_ev.get(key)):
-                            pass
-                        elif pub_cover is not None and all(_exempt_by(g) for g in pub_cover):
+                        pub_cover = self.pub_exempt.get(key)
+                        if pub_cover is not None and all(
+                            (g.reprint is not None and g.reprint.exempts_paper(paper)) or _exempt_by(g.ev)
+                            for g in pub_cover
+                        ):
                             pass
                         else:
                             sid_evs = self.pub_sid_ev.get(key) if self.pub_sid_ev is not None else None
@@ -1342,36 +1397,17 @@ class _GroupConflictIndex:
             return True
 
         if a.pub_by_key and b.pub_by_key and (a.strict_pub_keys or b.strict_pub_keys):
-            assert (
-                a.pub_ev is not None
-                and b.pub_ev is not None
-                and a.pub_reprint is not None
-                and b.pub_reprint is not None
-            )
+            assert a.pub_exempt is not None and b.pub_exempt is not None
             for key in a.pub_by_key.keys() & b.pub_by_key.keys():
                 if (a.strict_pub_keys and key in a.strict_pub_keys) or (b.strict_pub_keys and key in b.strict_pub_keys):
                     by_a, by_b = a.pub_by_key[key], b.pub_by_key[key]
                     if len(by_a) > 1 or len(by_b) > 1 or by_a.keys() != by_b.keys():
-                        rep_a = a.pub_reprint.get(key)
-                        rep_b = b.pub_reprint.get(key)
-                        if rep_a is not None and rep_b is not None and rep_a.exempts_summary(rep_b):
+                        cov_a = a.pub_exempt.get(key)
+                        cov_b = b.pub_exempt.get(key)
+                        if cov_a and cov_b and all(ga.exempts_group(gb) for ga in cov_a for gb in cov_b):
                             continue
-                        ev_a = a.pub_ev.get(key)
-                        ev_b = b.pub_ev.get(key)
-                        if ev_a is not None and ev_a.exempts_bucket(ev_b):
-                            continue
-                        cov_a = (
-                            [ev_a]
-                            if ev_a is not None
-                            else (a.pub_ev_cover.get(key) if a.pub_ev_cover is not None else None)
-                        )
-                        cov_b = (
-                            [ev_b]
-                            if ev_b is not None
-                            else (b.pub_ev_cover.get(key) if b.pub_ev_cover is not None else None)
-                        )
-                        if cov_a and cov_b and all(ga.exempts_bucket(gb) for ga in cov_a for gb in cov_b):
-                            continue
+                        ev_a = cov_a[0].ev if (cov_a and len(cov_a) == 1) else None
+                        ev_b = cov_b[0].ev if (cov_b and len(cov_b) == 1) else None
                         sev_a = a.pub_sid_ev.get(key) if a.pub_sid_ev is not None else None
                         sev_b = b.pub_sid_ev.get(key) if b.pub_sid_ev is not None else None
                         for sid_a, pids_a in by_a.items():

@@ -3266,3 +3266,127 @@ class TestReviewRegressionFixes:
             out, _ = clusterer.predict({"b": sorted(papers)}, ds, dists={"b": np.array([0.0], dtype=np.float16)})
         assert len(out) == 2
         assert eval_cnt <= 3 * n_null + 10, f"expected O(N) evaluated pairs (~12k), got {eval_cnt}"
+
+    def test_incremental_pub_exempt_cover_handles_complementary_reprint_and_uri(self):
+        # Astra round-28 #1: two required seeds with complementary reprint (surname) and URI
+        # exemptions followed by 2,000 records carrying both must short-circuit via pub_exempt
+        # in O(N) (~5.3s and 2M scalar calls before fix), while still splitting genuine conflicts.
+        import time
+        from unittest.mock import patch
+
+        n = 2000
+        papers = {
+            "0": _paper(
+                title="Clinical Notes", authors=[("Alice", "Smith")], source="Dynamic:UChicago", source_id="s0"
+            ),
+            "1": _paper(
+                title="Clinical Notes",
+                authors=[("Bob", "Jones")],
+                source="Dynamic:UChicago",
+                source_id="s1",
+                source_uris=["https://example.org/u"],
+            ),
+        }
+        for i in range(2, n):
+            papers[str(i)] = _paper(
+                title="Clinical Notes",
+                authors=[("Alice", "Smith")],
+                source="Dynamic:UChicago",
+                source_id=f"s{i}",
+                source_uris=["https://example.org/u"],
+            )
+        ds = PDData(papers, name="inc_pub_exempt_comp", mode="inference", cluster_seeds={"0": {"1": "require"}})
+        clusterer = Clusterer(FeaturizationInfo(), _ConstantClassifier(0.1), n_jobs=1)
+        clusterer.set_params({"eps": 0.5})
+
+        orig = ds.has_post_cluster_conflict
+        calls = 0
+
+        def counting(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            return orig(*args, **kwargs)
+
+        t0 = time.perf_counter()
+        with patch.object(ds, "has_post_cluster_conflict", side_effect=counting):
+            out = clusterer.predict_incremental(list(ds.papers), ds)
+        dt = time.perf_counter() - t0
+        assert len(out) == 1 and len(next(iter(out.values()))) == n
+        assert calls == 0, f"expected 0 scalar conflict calls via pub_exempt, got {calls}"
+        assert dt < 1.0, f"incremental complementary pub_exempt took {dt:.2f}s"
+
+        papers_conflict = {
+            "0": _paper(
+                title="Clinical Notes", authors=[("Alice", "Smith")], source="Dynamic:UChicago", source_id="s0"
+            ),
+            "1": _paper(
+                title="Clinical Notes",
+                authors=[("Bob", "Jones")],
+                source="Dynamic:UChicago",
+                source_id="s1",
+                source_uris=["https://example.org/u"],
+            ),
+            "bad1": _paper(
+                title="Clinical Notes",
+                authors=[("Carol", "Lee")],
+                source="Dynamic:UChicago",
+                source_id="s_bad1",
+                source_uris=["https://example.org/u"],
+            ),
+            "bad2": _paper(
+                title="Clinical Notes",
+                authors=[("Alice", "Smith")],
+                source="Dynamic:UChicago",
+                source_id="s_bad2",
+            ),
+        }
+        ds_c = PDData(
+            papers_conflict, name="inc_pub_exempt_comp_split", mode="inference", cluster_seeds={"0": {"1": "require"}}
+        )
+        out_c = clusterer.predict_incremental(["0", "1", "bad1", "bad2"], ds_c)
+        assert {frozenset(v) for v in out_c.values()} == {
+            frozenset({"0", "1"}),
+            frozenset({"bad1"}),
+            frozenset({"bad2"}),
+        }
+
+    def test_running_headers_deduplicates_pdf_hashes_and_scales_on_dense_pdfs(self):
+        # Astra round-28 #2: duplicate extraction records on a single PDF plus dense multi-title
+        # PDFs must not trigger quadratic title scans in _running_headers (~4.3s before fix).
+        import time
+
+        papers_single = {}
+        for i in range(4000):
+            papers_single[f"g{i}"] = _paper(
+                title="Header", authors=[("Alice", "Smith")], source="Grobid", pdf_hash="h1"
+            )
+            papers_single[f"m{i}"] = _paper(title=f"Article {i}", authors=[], source="Publisher", pdf_hash="h1")
+        t0 = time.perf_counter()
+        ds_single = PDData(papers_single, name="rh_single_pdf_8k", mode="inference")
+        dt_single = time.perf_counter() - t0
+        assert ds_single.running_headers == set()
+        assert dt_single < 2.0, f"single-PDF _running_headers took {dt_single:.2f}s"
+
+        papers_two = {}
+        for i in range(1000):
+            papers_two[f"a1_{i}"] = _paper(title=f"alpha x{i}", authors=[], source="Publisher", pdf_hash="h1")
+            papers_two[f"b1_{i}"] = _paper(title=f"beta y{i}", authors=[], source="Publisher", pdf_hash="h1")
+            papers_two[f"a2_{i}"] = _paper(title=f"alpha x{i}", authors=[], source="Publisher", pdf_hash="h2")
+            papers_two[f"b2_{i}"] = _paper(title=f"beta y{i}", authors=[], source="Publisher", pdf_hash="h2")
+            papers_two[f"g1_{i}"] = _paper(title=f"alpha beta q{i}", authors=[], source="Grobid", pdf_hash="h1")
+            papers_two[f"g2_{i}"] = _paper(title=f"alpha beta q{i}", authors=[], source="Grobid", pdf_hash="h2")
+        t0 = time.perf_counter()
+        ds_two = PDData(papers_two, name="rh_two_pdfs_dense", mode="inference")
+        dt_two = time.perf_counter() - t0
+        assert ds_two.running_headers == set()
+        assert dt_two < 2.0, f"dense two-PDF _running_headers took {dt_two:.2f}s"
+
+        # Genuine running headers across 2 PDFs with >=2 distinct contradicting titles still detected.
+        papers_real = {
+            "g1": _paper(title="Running Header", authors=[("Alice", "Smith")], source="Grobid", pdf_hash="h1"),
+            "m1": _paper(title="Real Paper One", authors=[], source="Publisher", pdf_hash="h1"),
+            "g2": _paper(title="Running Header", authors=[("Bob", "Jones")], source="Grobid", pdf_hash="h2"),
+            "m2": _paper(title="Real Paper Two", authors=[], source="Publisher", pdf_hash="h2"),
+        }
+        ds_real = PDData(papers_real, name="rh_genuine", mode="inference")
+        assert ds_real.running_headers == {"g1", "g2"}

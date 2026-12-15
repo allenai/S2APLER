@@ -624,19 +624,98 @@ def _running_headers(papers: Dict[str, "Paper"], containers: Set[str]) -> Set[st
         if paper.source in PDF_SOURCES:
             extracts[paper.block, paper.title].append(pid)
     headers: Set[str] = set()
+    hash_index: Dict[Tuple[Any, str], Tuple[List[str], int, Set[str], Dict[str, int], Dict[str, Set[int]]]] = {}
     for (block, title), ids in extracts.items():
         if len(ids) < 2:
             continue
+        unique_hashes = {pdf_hash for i in ids if (pdf_hash := papers[i].pdf_hash)}
+        if len(unique_hashes) < 2:
+            continue
         tokens = set(title.split()) - _HEADER_STOPWORDS
-        conflicts = {
-            (pdf_hash, other)
-            for i in ids
-            if (pdf_hash := papers[i].pdf_hash)
-            for other in by_hash[block, pdf_hash]
-            if tokens.isdisjoint(other.split())
-        }
-        if len({h for h, _ in conflicts}) >= 2 and len({t for _, t in conflicts}) >= 2:
-            headers.update(ids)
+        conflict_hashes: Set[str] = set()
+        conflict_titles: Set[str] = set()
+        for pdf_hash in unique_hashes:
+            key = (block, pdf_hash)
+            titles = by_hash[key]
+            if not tokens:
+                it = iter(titles)
+                first = next(it, None)
+                if first is not None:
+                    conflict_hashes.add(pdf_hash)
+                    conflict_titles.add(first)
+                    if len(conflict_titles) < 2:
+                        second = next(it, None)
+                        if second is not None:
+                            conflict_titles.add(second)
+            elif len(titles) <= 16:
+                for other in titles:
+                    if tokens.isdisjoint(other.split()):
+                        conflict_hashes.add(pdf_hash)
+                        conflict_titles.add(other)
+                        if len(conflict_titles) >= 2:
+                            break
+            else:
+                idx_entry = hash_index.get(key)
+                if idx_entry is None:
+                    titles_list = list(titles)
+                    m = len(titles_list)
+                    postings: Dict[str, List[int]] = defaultdict(list)
+                    for idx, other in enumerate(titles_list):
+                        for tok in set(other.split()):
+                            postings[tok].append(idx)
+                    all_mask = (1 << m) - 1
+                    heavy_thresh = max(32, m // 64)
+                    n_bytes = (m + 7) // 8
+                    all_tokens: Set[str] = set()
+                    heavy_masks: Dict[str, int] = {}
+                    light_postings: Dict[str, Set[int]] = {}
+                    for tok, idxs in postings.items():
+                        if len(idxs) == m:
+                            all_tokens.add(tok)
+                        elif len(idxs) >= heavy_thresh:
+                            buf = bytearray(n_bytes)
+                            for idx in idxs:
+                                buf[idx >> 3] |= 1 << (idx & 7)
+                            heavy_masks[tok] = int.from_bytes(buf, "little")
+                        else:
+                            light_postings[tok] = set(idxs)
+                    idx_entry = (titles_list, all_mask, all_tokens, heavy_masks, light_postings)
+                    hash_index[key] = idx_entry
+                titles_list, all_mask, all_tokens, heavy_masks, light_postings = idx_entry
+                if not tokens.isdisjoint(all_tokens):
+                    continue
+                covered = 0
+                for tok in tokens:
+                    if (hm := heavy_masks.get(tok)) is not None:
+                        covered |= hm
+                        if covered == all_mask:
+                            break
+                if covered == all_mask:
+                    continue
+                rem = all_mask & ~covered
+                light_sets = [lp for tok in tokens if (lp := light_postings.get(tok)) is not None]
+                if not light_sets:
+                    lsb = rem & -rem
+                    conflict_hashes.add(pdf_hash)
+                    conflict_titles.add(titles_list[lsb.bit_length() - 1])
+                    if len(conflict_titles) < 2:
+                        rem ^= lsb
+                        if rem:
+                            conflict_titles.add(titles_list[(rem & -rem).bit_length() - 1])
+                else:
+                    excluded = light_sets[0] if len(light_sets) == 1 else set().union(*light_sets)
+                    while rem:
+                        lsb = rem & -rem
+                        idx = lsb.bit_length() - 1
+                        rem ^= lsb
+                        if idx not in excluded:
+                            conflict_hashes.add(pdf_hash)
+                            conflict_titles.add(titles_list[idx])
+                            if len(conflict_titles) >= 2:
+                                break
+            if len(conflict_hashes) >= 2 and len(conflict_titles) >= 2:
+                headers.update(ids)
+                break
     if not headers:
         return headers
     # Separate downloads of one work can differ in hash and parsed authors; keep copies sharing a long abstract.
