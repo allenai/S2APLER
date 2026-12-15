@@ -408,6 +408,15 @@ class _GroupConflictIndex:
                         if dataset.has_post_cluster_conflict(pid_a, pid_b):
                             return True
                 return False
+            # Probe a small cross-sample first: conflicting publisher/DOI/PMID groups typically
+            # trigger on the first few pairs, avoiding an O((|a|+|b|)^2) mask build.
+            for pid_a in list_a[:4]:
+                seed_a = require.get(pid_a)
+                for pid_b in list_b[:4]:
+                    if seed_a is not None and require.get(pid_b) == seed_a:
+                        continue
+                    if dataset.has_post_cluster_conflict(pid_a, pid_b):
+                        return True
             masked = _cluster_conflict_mask(list_a + list_b, dataset, {}, ignore_cluster_seeds=ignore_cluster_seeds)
             if masked is None:
                 return False
@@ -527,11 +536,16 @@ def _join_clusters_by_ids(
             if paper_id in dataset.cluster_seeds_require:
                 require_seeds[label].add(dataset.cluster_seeds_require[paper_id])
     # A shared pdf_hash can bridge otherwise unrelated publisher/work clusters through
-    # extraction copies. Track per-group conflict indices so pdf_hash bridges check conflicts in O(1)
-    # when no conflict triggers apply, avoiding quadratic/cubic rescans on large shared-PDF groups.
-    has_conflict_fn = join_titled and hasattr(dataset, "has_post_cluster_conflict")
+    # extraction copies (or null-title publisher records). Track per-group conflict indices so
+    # pdf_hash bridges check conflicts in O(1) when no conflict triggers apply.
+    has_conflict_fn = hasattr(dataset, "has_post_cluster_conflict")
+    need_conflict_indices = has_conflict_fn and (
+        any(dataset.papers[pid].pdf_hash for pid in paper_ids)
+        if join_titled
+        else any(dataset.papers[pid].pdf_hash for pid, lbl in label_of.items() if lbl >= first_null_label)
+    )
     group_indices: Dict[int, _GroupConflictIndex] = {}
-    if has_conflict_fn and any(dataset.papers[pid].pdf_hash for pid in paper_ids):
+    if need_conflict_indices:
         for paper_id, label in label_of.items():
             idx = group_indices.get(label)
             if idx is None:
@@ -547,6 +561,10 @@ def _join_clusters_by_ids(
         return label
 
     blocked_pdfs: Set[str] = set()
+    # Conflicts are monotonic under union-find merges, and only multi-paper roots (size > 1)
+    # can ever appear in more than one pdf_hash. Caching rejected multi-paper root pairs avoids
+    # repeating conflict checks across distinct shared pdf_hashes without quadratic singleton memory.
+    rejected_pdf_pairs: Set[Tuple[int, int]] = set()
 
     def union(label_a: int, label_b: int, may_join_titled: bool, pdf: Optional[str] = None) -> bool:
         root_a, root_b = find(label_a), find(label_b)
@@ -563,15 +581,17 @@ def _join_clusters_by_ids(
         seeds_a, seeds_b = require_seeds.get(root_a), require_seeds.get(root_b)
         if seeds_a and seeds_b and len(seeds_a | seeds_b) > 1:
             return False
-        if (
-            pdf
-            and group_indices
-            and group_indices[root_a].conflicts_with_group(
-                group_indices[root_b], dataset, ignore_cluster_seeds=ignore_cluster_seeds
-            )
-        ):
-            blocked_pdfs.add(pdf)
-            return False
+        if pdf and group_indices:
+            pair_key = (root_a, root_b) if root_a < root_b else (root_b, root_a)
+            if pair_key in rejected_pdf_pairs:
+                blocked_pdfs.add(pdf)
+                return False
+            idx_a, idx_b = group_indices[root_a], group_indices[root_b]
+            if idx_a.conflicts_with_group(idx_b, dataset, ignore_cluster_seeds=ignore_cluster_seeds):
+                if idx_a.size > 1 and idx_b.size > 1:
+                    rejected_pdf_pairs.add(pair_key)
+                blocked_pdfs.add(pdf)
+                return False
         kept, merged = min(root_a, root_b), max(root_a, root_b)
         parent[merged] = kept
         if group_indices:
@@ -607,20 +627,155 @@ def _join_clusters_by_ids(
             elif not earlier:
                 groups_for_key[key] = [label]
 
-    def _union_compatible_roots(roots: List[int]) -> None:
-        if not partners and not require_seeds:
-            first = roots[0]
+    def _union_compatible_roots(roots: List[int], may_join_titled: bool) -> None:
+        if may_join_titled:
+            if not partners and not require_seeds:
+                first = roots[0]
+                for root in roots[1:]:
+                    union(first, root, may_join_titled=True, pdf=None)
+                return
+            reps: List[int] = [roots[0]]
             for root in roots[1:]:
-                union(first, root, may_join_titled=True, pdf=None)
+                for idx, rep in enumerate(reps):
+                    if union(rep, root, may_join_titled=True, pdf=None):
+                        reps[idx] = find(rep)
+                        break
+                else:
+                    reps.append(root)
             return
-        reps: List[int] = [roots[0]]
-        for root in roots[1:]:
-            for idx, rep in enumerate(reps):
-                if union(rep, root, may_join_titled=True, pdf=None):
-                    reps[idx] = find(rep)
+
+        titled = [r for r in roots if find(r) < first_null_label]
+        nulls = [r for r in roots if find(r) >= first_null_label]
+        if not nulls:
+            return
+        if not partners and not require_seeds:
+            anchor = titled[0] if titled else nulls[0]
+            for n_root in nulls:
+                if n_root != anchor:
+                    union(anchor, n_root, may_join_titled=False, pdf=None)
+            return
+        unattached: List[int] = []
+        for n_root in nulls:
+            for t_root in titled:
+                if union(t_root, n_root, may_join_titled=False, pdf=None):
                     break
             else:
-                reps.append(root)
+                for idx, rep in enumerate(unattached):
+                    if union(rep, n_root, may_join_titled=False, pdf=None):
+                        unattached[idx] = find(rep)
+                        break
+                else:
+                    unattached.append(n_root)
+
+    def _pairwise_join_pdf_roots(roots: List[int], pdf_hash: str, may_join_titled: bool) -> None:
+        for i_pos in range(len(roots)):
+            ri = find(roots[i_pos])
+            ri_titled = not may_join_titled and ri < first_null_label
+            for j_pos in range(i_pos + 1, len(roots)):
+                if ri_titled and find(roots[j_pos]) < first_null_label:
+                    continue
+                union(ri, roots[j_pos], may_join_titled=may_join_titled, pdf=pdf_hash)
+                ri = find(ri)
+                if not may_join_titled and ri < first_null_label:
+                    ri_titled = True
+
+    def _batch_join_pdf_roots(roots: List[int], pdf_hash: str, may_join_titled: bool) -> None:
+        r_count = len(roots)
+        all_pids: List[str] = []
+        root_of_pos_list: List[int] = []
+        for r_idx, root in enumerate(roots):
+            g_idx = group_indices[root]
+            group_pids = g_idx.notices + g_idx.non_notices
+            all_pids.extend(group_pids)
+            root_of_pos_list.extend([r_idx] * len(group_pids))
+        masked = _cluster_conflict_mask(all_pids, dataset, {}, ignore_cluster_seeds=ignore_cluster_seeds)
+        if masked is None:
+            _union_compatible_roots(roots, may_join_titled=may_join_titled)
+            return
+        i_sub, j_sub, conflict_mask = masked
+        root_of_pos = np.asarray(root_of_pos_list, dtype=np.int32)
+        ci = root_of_pos[i_sub[conflict_mask]]
+        cj = root_of_pos[j_sub[conflict_mask]]
+        diff_r = ci != cj
+        if not diff_r.any():
+            _union_compatible_roots(roots, may_join_titled=may_join_titled)
+            return
+        blocked_pdfs.add(pdf_hash)
+        root_conflict = np.zeros((r_count, r_count), dtype=bool)
+        ci_d, cj_d = ci[diff_r], cj[diff_r]
+        root_conflict[ci_d, cj_d] = True
+        root_conflict[cj_d, ci_d] = True
+        if int(root_conflict.sum()) >= r_count * (r_count - 1):
+            return
+        local_parent = list(range(r_count))
+
+        def _lfind(x: int) -> int:
+            while local_parent[x] != x:
+                local_parent[x] = local_parent[local_parent[x]]
+                x = local_parent[x]
+            return x
+
+        for a_i in range(r_count):
+            ra = _lfind(a_i)
+            if ra != a_i:
+                continue
+            ra_titled = not may_join_titled and find(roots[ra]) < first_null_label
+            compat = np.flatnonzero(~root_conflict[ra, a_i + 1 :]) + (a_i + 1)
+            for b_i in compat.tolist():
+                rb = _lfind(b_i)
+                if rb == ra or root_conflict[ra, rb]:
+                    continue
+                if ra_titled and find(roots[rb]) < first_null_label:
+                    continue
+                if union(roots[ra], roots[rb], may_join_titled=may_join_titled, pdf=None):
+                    local_parent[rb] = ra
+                    root_conflict[ra] |= root_conflict[rb]
+                    root_conflict[:, ra] |= root_conflict[:, rb]
+                    if not may_join_titled and find(roots[ra]) < first_null_label:
+                        ra_titled = True
+
+    def _join_pdf_roots(roots: List[int], pdf_hash: str, may_join_titled: bool) -> None:
+        if len(roots) < 2:
+            return
+        if not group_indices:
+            _union_compatible_roots(roots, may_join_titled=may_join_titled)
+            return
+        if len(roots) <= 8:
+            _pairwise_join_pdf_roots(roots, pdf_hash, may_join_titled=may_join_titled)
+            return
+        # If large multi-paper clusters dominate this pdf_hash, evaluate them via cached
+        # pairwise checks so they are never repeatedly expanded into quadratic masks across
+        # multiple shared pdf_hashes; batch the remaining small roots in one vectorized pass.
+        total_pids = sum(group_indices[r].size for r in roots)
+        if total_pids <= 16 * len(roots):
+            _batch_join_pdf_roots(roots, pdf_hash, may_join_titled=may_join_titled)
+            return
+        big_roots = [r for r in roots if group_indices[r].size > 16]
+        small_roots = [r for r in roots if group_indices[r].size <= 16]
+        if len(big_roots) >= 2:
+            _pairwise_join_pdf_roots(big_roots, pdf_hash, may_join_titled=may_join_titled)
+            big_roots = list(dict.fromkeys(find(r) for r in big_roots))
+        for b_root in big_roots:
+            br = find(b_root)
+            br_titled = not may_join_titled and br < first_null_label
+            for s_root in small_roots:
+                sr = find(s_root)
+                if br_titled and sr < first_null_label:
+                    continue
+                if union(br, sr, may_join_titled=may_join_titled, pdf=pdf_hash):
+                    br = find(br)
+                    if not may_join_titled and br < first_null_label:
+                        br_titled = True
+        big_root_set = {find(r) for r in big_roots}
+        rem_small = list(dict.fromkeys(r for sr in small_roots if (r := find(sr)) not in big_root_set))
+        if not may_join_titled:
+            rem_titled = [r for r in rem_small if r < first_null_label]
+            rem_nulls = [r for r in rem_small if r >= first_null_label]
+            rem_small = rem_titled + rem_nulls if rem_nulls else []
+        if len(rem_small) <= 8:
+            _pairwise_join_pdf_roots(rem_small, pdf_hash, may_join_titled=may_join_titled)
+        else:
+            _batch_join_pdf_roots(rem_small, pdf_hash, may_join_titled=may_join_titled)
 
     # Resolve pdf_hash bridges per hash. Deduplicating to current roots avoids rescanning
     # repeated papers in the same cluster, and batching large fragmented root sets (> 8)
@@ -629,75 +784,19 @@ def _join_clusters_by_ids(
         titled_roots = list(dict.fromkeys(find(lbl) for lbl, is_titled in entries if is_titled))
         null_labels = [lbl for lbl, is_titled in entries if not is_titled]
         if join_titled and len(titled_roots) >= 2:
-            if not group_indices:
-                _union_compatible_roots(titled_roots)
-            elif len(titled_roots) <= 8:
-                for i_pos in range(len(titled_roots)):
-                    for j_pos in range(i_pos + 1, len(titled_roots)):
-                        union(titled_roots[i_pos], titled_roots[j_pos], may_join_titled=True, pdf=pdf_hash)
-            else:
-                r_count = len(titled_roots)
-                all_pids: List[str] = []
-                root_of_pos_list: List[int] = []
-                for r_idx, root in enumerate(titled_roots):
-                    g_idx = group_indices[root]
-                    group_pids = g_idx.notices + g_idx.non_notices
-                    all_pids.extend(group_pids)
-                    root_of_pos_list.extend([r_idx] * len(group_pids))
-                masked = _cluster_conflict_mask(all_pids, dataset, {}, ignore_cluster_seeds=ignore_cluster_seeds)
-                if masked is None:
-                    _union_compatible_roots(titled_roots)
-                else:
-                    i_sub, j_sub, conflict_mask = masked
-                    root_of_pos = np.asarray(root_of_pos_list, dtype=np.int32)
-                    ci = root_of_pos[i_sub[conflict_mask]]
-                    cj = root_of_pos[j_sub[conflict_mask]]
-                    diff_r = ci != cj
-                    if not diff_r.any():
-                        _union_compatible_roots(titled_roots)
-                    else:
-                        blocked_pdfs.add(pdf_hash)
-                        root_conflict = np.zeros((r_count, r_count), dtype=bool)
-                        ci_d, cj_d = ci[diff_r], cj[diff_r]
-                        root_conflict[ci_d, cj_d] = True
-                        root_conflict[cj_d, ci_d] = True
-                        if int(root_conflict.sum()) < r_count * (r_count - 1):
-                            local_parent = list(range(r_count))
-
-                            def _lfind(x: int) -> int:
-                                while local_parent[x] != x:
-                                    local_parent[x] = local_parent[local_parent[x]]
-                                    x = local_parent[x]
-                                return x
-
-                            for a_i in range(r_count):
-                                ra = _lfind(a_i)
-                                if ra != a_i:
-                                    continue
-                                compat = np.flatnonzero(~root_conflict[ra, a_i + 1 :]) + (a_i + 1)
-                                for b_i in compat.tolist():
-                                    rb = _lfind(b_i)
-                                    if rb == ra or root_conflict[ra, rb]:
-                                        continue
-                                    if union(titled_roots[ra], titled_roots[rb], may_join_titled=True, pdf=None):
-                                        local_parent[rb] = ra
-                                        root_conflict[ra] |= root_conflict[rb]
-                                        root_conflict[:, ra] |= root_conflict[:, rb]
+            _join_pdf_roots(titled_roots, pdf_hash, may_join_titled=True)
 
         if null_labels:
-            earlier_null: List[int] = list(dict.fromkeys(find(r) for r in titled_roots))
-            for n_lbl in null_labels:
-                for other in earlier_null:
-                    union(other, n_lbl, may_join_titled=False, pdf=None)
-                if constrained:
-                    earlier_null = list(dict.fromkeys(find(group) for group in [*earlier_null, n_lbl]))
-                elif not earlier_null:
-                    earlier_null = [n_lbl]
+            all_roots = list(dict.fromkeys(find(lbl) for lbl, _ in entries))
+            active_titled = [r for r in all_roots if r < first_null_label]
+            active_nulls = [r for r in all_roots if r >= first_null_label]
+            if active_nulls and (active_titled or len(active_nulls) >= 2):
+                _join_pdf_roots(active_titled + active_nulls, pdf_hash, may_join_titled=False)
 
     # When a pdf_hash bridge was blocked, still attach any unseeded PDF-only extraction
     # carrying that hash to its single unambiguous non-PDF anchor (never moving papers that
     # participate in explicit partial supervision).
-    if blocked_pdfs:
+    if join_titled and blocked_pdfs:
         supervised_pids: Set[str] = set()
         if partial_supervision:
             for pid_a, pid_b in partial_supervision:

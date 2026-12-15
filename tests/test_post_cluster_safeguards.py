@@ -1606,3 +1606,63 @@ class TestReviewRegressionFixes:
         )
         out = predictor.predict_one(inst).prediction
         assert {frozenset(g) for g in out.values()} == {frozenset({"a", "b"}), frozenset({"c"})}
+
+    def test_two_large_conflicting_clusters_sharing_many_pdfs_are_not_cubic(self):
+        # Astra round-6 #1: two large conflicting Sage clusters sharing 400 distinct pdf_hashes
+        # used to rebuild the quadratic conflict mask 400 times (~14.5s).
+        n_hashes = 400
+        papers = {}
+        pids = []
+        labels = []
+        for i in range(n_hashes):
+            papers[f"a{i}"] = _paper(title="Study", source="Sage", source_id=f"sa_{i}", pdf_hash=f"h_{i}")
+            papers[f"b{i}"] = _paper(title="Study", source="Sage", source_id=f"sb_{i}", pdf_hash=f"h_{i}")
+            pids.extend([f"a{i}", f"b{i}"])
+            labels.extend([0, 1])
+        dataset = PDData(papers, name="cubic_pdf_clusters", mode="inference")
+        t0 = time.perf_counter()
+        joined = _join_clusters_by_ids(pids, labels, dataset, first_null_label=2, join_titled=True)
+        elapsed = time.perf_counter() - t0
+        assert len(set(joined)) == 2
+        assert elapsed < 1.0, f"multi-PDF join between 2 large clusters took {elapsed:.2f}s"
+
+    def test_null_title_pdf_attachment_enforces_publisher_conflict_safeguard(self):
+        # Astra round-6 #2: null-title Sage record with distinct source_id sharing a pdf_hash
+        # with a titled Sage record must not bypass publisher conflict safeguards; a non-conflicting
+        # Grobid null-title record sharing the same pdf_hash still attaches.
+        papers = {
+            "a": _paper(title="Study", source="Sage", source_id="a", pdf_hash="h"),
+            "b": _paper(title=None, source="Sage", source_id="b", pdf_hash="h"),
+            "c": _paper(title=None, source="Grobid", pdf_hash="h"),
+        }
+        dataset = PDData(papers, name="null_title_pub_conflict", mode="inference")
+        clusterer = Clusterer(
+            FeaturizationInfo(),
+            _ConstantClassifier(0.9),
+            n_jobs=1,
+            use_default_constraints_as_supervision=True,
+        )
+        clusterer.set_params({"eps": 0.5})
+        pred, _ = clusterer.predict({"b": ["a", "b", "c"]}, dataset)
+        assert {frozenset(g) for g in pred.values()} == {frozenset({"a", "c"}), frozenset({"b"})}
+
+    def test_fragmented_null_title_publisher_singletons_sharing_pdf_stay_fast(self):
+        # Ensure null-title conflict checks on 600 fragmented Sage singletons use the batched path.
+        n = 600
+        papers = {
+            f"n{i:04d}": _paper(title=None, source="Sage", source_id=f"sage_{i}", pdf_hash="shared_null_pdf")
+            for i in range(n)
+        }
+        dataset = PDData(papers, name="null_frag_pub_pdf", mode="inference")
+        clusterer = Clusterer(
+            FeaturizationInfo(),
+            _ConstantClassifier(0.9),
+            n_jobs=1,
+            use_default_constraints_as_supervision=True,
+        )
+        clusterer.set_params({"eps": 0.5})
+        t0 = time.perf_counter()
+        pred, _ = clusterer.predict({"b": sorted(papers)}, dataset)
+        elapsed = time.perf_counter() - t0
+        assert len(pred) == n
+        assert elapsed < 2.0, f"fragmented null-title PDF join took {elapsed:.2f}s for {n} records"
