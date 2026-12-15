@@ -308,7 +308,80 @@ def _same_long_abstract(p1: "Paper", p2: "Paper") -> bool:
     wa, wb = set(a.split()), set(b.split())
     if len(wa) < 25 or len(wb) < 25:
         return False
+    if min(len(wa), len(wb)) / max(len(wa), len(wb)) < 0.85:
+        return False
     return len(wa & wb) / len(wa | wb) >= 0.85
+
+
+def _same_long_abstract_pairs(papers: List["Paper"]) -> Set[Tuple[int, int]]:
+    """Exact index pairs (i < j) with distinct 200-char prefixes that still satisfy Jaccard >= 0.85.
+
+    Callers should combine this with exact 200-char prefix equality for full _same_long_abstract parity.
+    """
+    by_word_set: Dict[frozenset[str], List[int]] = defaultdict(list)
+    prefixes: Dict[int, str] = {}
+    for idx, paper in enumerate(papers):
+        text = paper.abstract_ngram_text
+        if not text or len(text) < 200:
+            continue
+        prefixes[idx] = text[:200]
+        words = frozenset(text.split())
+        if len(words) >= 25:
+            by_word_set[words].append(idx)
+
+    matched: Set[Tuple[int, int]] = set()
+    # Same word set with differing 200-char prefixes (e.g. reordered sentences) has Jaccard = 1.0.
+    for idxs in by_word_set.values():
+        if len(idxs) > 1 and len({prefixes[i] for i in idxs}) > 1:
+            for pos_a in range(len(idxs)):
+                ia = idxs[pos_a]
+                for pos_b in range(pos_a + 1, len(idxs)):
+                    ib = idxs[pos_b]
+                    if prefixes[ia] != prefixes[ib]:
+                        matched.add((ia, ib) if ia < ib else (ib, ia))
+
+    unique_sets = list(by_word_set.items())
+    if len(unique_sets) < 2:
+        return matched
+
+    doc_freq: Dict[str, int] = defaultdict(int)
+    for words, _ in unique_sets:
+        for word in words:
+            doc_freq[word] += 1
+
+    # Exact prefix filter for Jaccard >= 0.85 over unique abstract word sets.
+    postings: Dict[str, List[int]] = defaultdict(list)
+    for uid, (words, _) in enumerate(unique_sets):
+        ordered = sorted(words, key=lambda token: (doc_freq[token], token))
+        prefix_len = int(len(ordered) * 0.15) + 1
+        for token in ordered[:prefix_len]:
+            postings[token].append(uid)
+
+    seen_uid_pairs: Set[Tuple[int, int]] = set()
+    for uids in postings.values():
+        if len(uids) < 2:
+            continue
+        for pos_a in range(len(uids)):
+            ua = uids[pos_a]
+            wa, idxs_a = unique_sets[ua]
+            la = len(wa)
+            for pos_b in range(pos_a + 1, len(uids)):
+                ub = uids[pos_b]
+                upair = (ua, ub) if ua < ub else (ub, ua)
+                if upair in seen_uid_pairs:
+                    continue
+                seen_uid_pairs.add(upair)
+                wb, idxs_b = unique_sets[ub]
+                lb = len(wb)
+                if min(la, lb) / max(la, lb) < 0.85:
+                    continue
+                inter = len(wa & wb)
+                if inter / (la + lb - inter) >= 0.85:
+                    for ia in idxs_a:
+                        for ib in idxs_b:
+                            if prefixes[ia] != prefixes[ib]:
+                                matched.add((ia, ib) if ia < ib else (ib, ia))
+    return matched
 
 
 def _shares_work_evidence(p1: "Paper", p2: "Paper") -> bool:
@@ -380,42 +453,39 @@ def _doi_conflict(p1: "Paper", p2: "Paper") -> bool:
     left, right = _doi_suffix(p1), _doi_suffix(p2)
     if not left or not right or left == right:
         return False
-    if _shares_work_evidence(p1, p2):
+    if not _corroborated_id_disagreement(p1, p2):
         return False
-    return _corroborated_id_disagreement(p1, p2)
+    return not _shares_work_evidence(p1, p2)
 
 
 def _pmid_conflict(p1: "Paper", p2: "Paper") -> bool:
     """Distinct PMIDs corroborated by author/year/short-title disagreement (when no shared work evidence)."""
     if not p1.pmid or not p2.pmid or p1.pmid == p2.pmid:
         return False
-    if _shares_work_evidence(p1, p2):
+    if not _corroborated_id_disagreement(p1, p2):
         return False
-    return _corroborated_id_disagreement(p1, p2)
+    return not _shares_work_evidence(p1, p2)
 
 
 def _boilerplate_conflict(p1: "Paper", p2: "Paper", containers: Set[str]) -> bool:
     """Generic boilerplate/front-matter titles should not merge across distinct authors, years, IDs, or PDFs."""
     if not (_is_boilerplate_title(p1.title) and _is_boilerplate_title(p2.title)):
         return False
-    if _shares_work_evidence(p1, p2):
-        return False
     if p1.pdf_hash and p1.pdf_hash == p2.pdf_hash and p1.pdf_hash not in containers:
         return False
     s1, s2 = _surname(p1), _surname(p2)
-    if s1 and s2 and s1 != s2:
-        return True
     y1, y2 = _year(p1), _year(p2)
-    if y1 and y2 and abs(y1 - y2) >= 2:
-        return True
     d1, d2 = _doi_suffix(p1), _doi_suffix(p2)
-    if d1 and d2 and d1 != d2:
-        return True
-    if p1.pmid and p2.pmid and p1.pmid != p2.pmid:
-        return True
-    if p1.pdf_hash and p2.pdf_hash and p1.pdf_hash != p2.pdf_hash and not (s1 and s1 == s2):
-        return True
-    return False
+    disagrees = (
+        bool(s1 and s2 and s1 != s2)
+        or bool(y1 and y2 and abs(y1 - y2) >= 2)
+        or bool(d1 and d2 and d1 != d2)
+        or bool(p1.pmid and p2.pmid and p1.pmid != p2.pmid)
+        or bool(p1.pdf_hash and p2.pdf_hash and p1.pdf_hash != p2.pdf_hash and not (s1 and s1 == s2))
+    )
+    if not disagrees:
+        return False
+    return not _shares_work_evidence(p1, p2)
 
 
 def _has_unrelated_works(recs: List["Paper"], min_count: int = 3) -> bool:
@@ -449,7 +519,10 @@ def _has_unrelated_works(recs: List["Paper"], min_count: int = 3) -> bool:
     return False
 
 
-def _filter_poison_dois(papers: Dict[str, "Paper"]) -> None:
+def _filter_poison_dois(
+    papers: Dict[str, "Paper"],
+    rejected_by_pdf: Optional[Dict[str, Set[str]]] = None,
+) -> None:
     """Drop DOIs reused across unrelated works in one block (short journal codes or contaminated issue DOIs)."""
     groups: Dict[Tuple[Any, str], List[str]] = defaultdict(list)
     for pid, paper in papers.items():
@@ -467,6 +540,8 @@ def _filter_poison_dois(papers: Dict[str, "Paper"]) -> None:
             is_poison = _has_unrelated_works(recs, min_count=3)
         if is_poison:
             for pid in ids:
+                if rejected_by_pdf is not None and (pdf_hash := papers[pid].pdf_hash):
+                    rejected_by_pdf[pdf_hash].add(doi)
                 papers[pid] = papers[pid]._replace(doi=None)
 
 
@@ -861,7 +936,7 @@ class PDData:
         logger.debug("preprocessing papers")
         self.papers = preprocess_papers_parallel(self.papers, self.n_jobs)
         logger.debug("preprocessed papers")
-        _filter_poison_dois(self.papers)
+        _filter_poison_dois(self.papers, rejected_by_pdf)
         self.multi_doi_pdf_hashes = self.get_multi_doi_pdf_hashes()
         if rejected_by_pdf:
             # Dropping an invalid/multi-DOI field must not reactivate a container PDF.

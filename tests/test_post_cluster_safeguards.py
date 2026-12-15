@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import os
+import time
 import warnings
+from itertools import combinations
 
 import numpy as np
 import pytest
@@ -13,7 +15,7 @@ from sklearn.preprocessing import LabelEncoder
 from s2apler.consts import LARGE_DISTANCE
 from s2apler.data import PDData, _work_doi, normalize_doi
 from s2apler.featurizer import FeaturizationInfo
-from s2apler.model import Clusterer, _join_clusters_by_ids, load_clusterer
+from s2apler.model import Clusterer, _cluster_conflict_pairs, _join_clusters_by_ids, load_clusterer
 from s2apler.text import is_publisher, source_key
 
 
@@ -827,3 +829,272 @@ def test_load_clusterer_silences_legacy_label_encoder_warning_and_refreshes_le()
     le = getattr(clusterer.classifier, "_le", None)
     assert isinstance(le, LabelEncoder)
     assert np.array_equal(le.classes_, np.array([0.0, 1.0]))
+
+
+class TestReviewRegressionFixes:
+    def test_poison_doi_filtering_preserves_container_pdf(self):
+        # Astra #1 & Fable #4: 3 unrelated papers share poison DOI 10.15446/hys, and one shares
+        # an issue PDF with a fourth unrelated paper carrying a different real DOI. Dropping the
+        # poison DOI must NOT reactivate the container PDF.
+        papers = {
+            "p1": _paper(
+                title="Quantum Optics in Cold Atoms",
+                authors=[("Alice", "Alpha")],
+                year=2018,
+                doi="10.15446/hys",
+                pdf_hash="issue_pdf",
+            ),
+            "p2": _paper(
+                title="Medieval Urban Architecture in Europe",
+                authors=[("Bob", "Beta")],
+                year=2018,
+                doi="10.15446/hys",
+            ),
+            "p3": _paper(
+                title="Marine Phytoplankton Ecology Study",
+                authors=[("Carol", "Gamma")],
+                year=2018,
+                doi="10.15446/hys",
+            ),
+            "p4": _paper(
+                title="Agricultural Trade Policy Reform",
+                authors=[("David", "Delta")],
+                year=2018,
+                doi="10.15446/hys.12345",
+                pdf_hash="issue_pdf",
+            ),
+        }
+        dataset = PDData(papers, name="poison_container", mode="inference")
+        assert dataset.papers["p1"].doi is None
+        assert dataset.papers["p4"].doi == "10.15446/hys.12345"
+        assert "issue_pdf" in dataset.multi_doi_pdf_hashes
+        assert dataset.get_constraint("p1", "p4") is None
+
+    def test_incremental_altered_cluster_enforces_disallow_against_full_restored_cluster(self):
+        # Astra #2: altered cluster {a, b} splits into subclusters during reclustering; u matches
+        # a's DOI, while b has an explicit disallow seed against u. u must NOT merge into {a, b}.
+        papers = {
+            "a": _paper(
+                title="Clinical Notes",
+                authors=[],
+                year=2020,
+                doi="10.1086/1001",
+                source="Dynamic:UChicago",
+                source_id="10.1086/1001",
+            ),
+            "b": _paper(
+                title="Clinical Notes",
+                authors=[],
+                year=2020,
+                doi="10.1086/1002",
+                source="Dynamic:UChicago",
+                source_id="10.1086/1002",
+            ),
+            "u": _paper(
+                title="Clinical Notes",
+                authors=[],
+                year=2020,
+                doi="10.1086/1001",
+                source="Crossref",
+            ),
+        }
+        dataset = PDData(
+            papers,
+            name="inc_altered_disallow",
+            mode="inference",
+            cluster_seeds={"a": {"b": "require"}, "b": {"u": "disallow"}},
+            altered_cluster_papers=["a"],
+        )
+        clusterer = Clusterer(
+            FeaturizationInfo(),
+            _ConstantClassifier(0.02),
+            n_jobs=1,
+            use_default_constraints_as_supervision=True,
+        )
+        clusterer.set_params({"eps": 0.5})
+        out = clusterer.predict_incremental(["a", "b", "u"], dataset)
+        assert {frozenset(g) for g in out.values()} == {frozenset({"a", "b"}), frozenset({"u"})}
+
+    def test_incremental_does_not_orphan_paper_sharing_work_id_with_seed_cluster(self):
+        # Fable #2: seed cluster {m1 (DOI A), m2 (DOI B, conflicting)} already exists; new paper n
+        # carries DOI A and should join its DOI's seed cluster instead of being orphaned.
+        papers = {
+            "m1": _paper(title="Short Title", authors=[("Alice", "Smith")], year=2010, doi="10.1000/a"),
+            "m2": _paper(title="Short Title", authors=[("Bob", "Jones")], year=2022, doi="10.1000/b"),
+            "n": _paper(title="Short Title", authors=[("Alice", "Smith")], year=2010, doi="10.1000/a"),
+        }
+        dataset = PDData(
+            papers,
+            name="inc_shared_doi_seed",
+            mode="inference",
+            cluster_seeds={"m1": {"m2": "require"}},
+        )
+        clusterer = Clusterer(
+            FeaturizationInfo(),
+            _ConstantClassifier(0.3),
+            n_jobs=1,
+            use_default_constraints_as_supervision=True,
+        )
+        clusterer.set_params({"eps": 0.5})
+        out = clusterer.predict_incremental(["m1", "m2", "n"], dataset)
+        assert {frozenset(g) for g in out.values()} == {frozenset({"m1", "m2", "n"})}
+
+    def test_refinement_never_splits_require_seed_pair(self):
+        # Fable #1: s1 and s2 share a require seed; conflicting DOIs propagated through a and z
+        # must never separate s1 from s2 regardless of paper ID sort order.
+        for s1_id, s2_id in [("s1", "s2"), ("z1", "a2")]:
+            papers = {
+                "a": _paper(title="Short Note", authors=[("Alice", "Smith")], year=2010, doi="10.1000/a"),
+                s1_id: _paper(title="Short Note", authors=[("Alice", "Smith")], year=2010, doi="10.1000/a"),
+                s2_id: _paper(title="Short Note", authors=[("Bob", "Jones")], year=2022, doi="10.1000/b"),
+                "z": _paper(title="Short Note", authors=[("Bob", "Jones")], year=2022, doi="10.1000/b"),
+            }
+            dataset = PDData(
+                papers,
+                name="req_seed_intact",
+                mode="inference",
+                cluster_seeds={s1_id: {s2_id: "require"}},
+            )
+            groups = _cluster_with_dists(
+                dataset,
+                {
+                    ("a", s1_id): 0.0,
+                    (s1_id, s2_id): 0.0,
+                    (s2_id, "z"): 0.0,
+                    ("a", s2_id): 0.2,
+                    ("a", "z"): 0.2,
+                    (s1_id, "z"): 0.2,
+                },
+            )
+            assert any({s1_id, s2_id}.issubset(g) for g in groups)
+
+    def test_vectorized_conflict_mask_matches_scalar_has_post_cluster_conflict(self):
+        # Exact parity check across all 6 conflict rules + positive work evidence + seeds/supervision.
+        abs_shared = " ".join(f"word{k}" for k in range(60))
+        abs_near = " ".join(f"word{k}" for k in range(58)) + " extra1 extra2"
+        abs_diff = " ".join(f"other{k}" for k in range(60))
+        papers = {
+            "p0": _paper(
+                title="Front Matter",
+                authors=[("A", "Smith")],
+                year=2010,
+                doi="10.1000/1",
+                source="UChicago",
+                source_id="s1",
+                abstract=abs_shared,
+                pdf_hash="h1",
+            ),
+            "p1": _paper(
+                title="Front Matter",
+                authors=[("B", "Jones")],
+                year=2015,
+                doi="10.1000/2",
+                source="UChicago",
+                source_id="s2",
+                abstract=abs_diff,
+                pdf_hash="h2",
+            ),
+            "p2": _paper(
+                title="Front Matter",
+                authors=[("B", "Jones")],
+                year=2015,
+                doi="10.1000/3",
+                source="Crossref",
+                abstract=abs_near,
+                pdf_hash="h3",
+            ),
+            "p3": _paper(
+                title="Brief Study",
+                authors=[("C", "Brown")],
+                year=2012,
+                pmid="111",
+                source="Medline",
+                source_id="m1",
+                source_uris=["https://example.org/x"],
+            ),
+            "p4": _paper(
+                title="Brief Study",
+                authors=[("D", "Green")],
+                year=2020,
+                pmid="222",
+                source="Medline",
+                source_id="m2",
+                source_uris=["https://example.org/x"],
+            ),
+            "p5": _paper(
+                title="Brief Study",
+                authors=[("E", "White")],
+                year=2021,
+                pmid="333",
+                source="Medline",
+                source_id="m3",
+            ),
+            "p6": _paper(
+                title="Erratum: Brief Study",
+                authors=[("E", "White")],
+                year=2021,
+                doi="10.1000/err",
+                source="Crossref",
+            ),
+            "p7": _paper(
+                title="Siggraph 97 Visual Proceedings",
+                source="ScienceParseMerged",
+                pdf_hash="rh1",
+            ),
+            "p8": _paper(
+                title="Siggraph 97 Visual Proceedings",
+                source="ScienceParseMerged",
+                pdf_hash="rh2",
+            ),
+            "p9": _paper(title="Fluid Dynamics in Graphics", authors=[("X", "One")], pdf_hash="rh1", source="ACM"),
+            "p10": _paper(title="Hair Shading Methods", authors=[("Y", "Two")], pdf_hash="rh2", source="ACM"),
+        }
+        dataset = PDData(papers, name="parity", mode="inference", cluster_seeds={"p3": {"p5": "require"}})
+        pids = sorted(papers)
+        supervision = {("p0", "p1"): 0.0}
+        vec = _cluster_conflict_pairs(pids, dataset, supervision)
+        scalar = []
+        for i, j in combinations(range(len(pids)), 2):
+            a, b = pids[i], pids[j]
+            if (a, b) in supervision or (b, a) in supervision:
+                continue
+            if a in dataset.cluster_seeds_require and dataset.cluster_seeds_require[
+                a
+            ] == dataset.cluster_seeds_require.get(b):
+                continue
+            if dataset.has_post_cluster_conflict(a, b):
+                scalar.append((i, j))
+        assert vec == scalar
+
+    def test_large_boilerplate_cluster_conflict_screening_is_fast(self):
+        # Fable #3: 1,600 Front Matter records with distinct DOIs and long abstracts used to take
+        # ~43s in Python; vectorized conflict screening + prefix-filtered abstracts stays sub-second.
+        def _alpha_tag(num: int) -> str:
+            chars = []
+            for _ in range(4):
+                chars.append(chr(ord("a") + (num % 26)))
+                num //= 26
+            return "".join(chars)
+
+        n = 1600
+        papers = {
+            f"p{i:04d}": _paper(
+                title="Front Matter",
+                authors=[("Author", f"Last{_alpha_tag(i)}")],
+                year=2000 + (i % 25),
+                doi=f"10.1000/fm.{i}",
+                abstract=" ".join(f"tok{_alpha_tag(i)}{_alpha_tag(w)}" for w in range(45)),
+                source="Crossref",
+            )
+            for i in range(n)
+        }
+        dataset = PDData(papers, name="fast_boiler", mode="inference")
+        pids = sorted(papers)
+        t0 = time.perf_counter()
+        from s2apler.model import _cluster_conflict_mask
+
+        res = _cluster_conflict_mask(pids, dataset, {})
+        elapsed = time.perf_counter() - t0
+        assert res is not None
+        assert int(res[2].sum()) == n * (n - 1) // 2
+        assert elapsed < 2.0, f"conflict screening took {elapsed:.2f}s for {n} boilerplate records"
