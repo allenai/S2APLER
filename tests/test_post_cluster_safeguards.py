@@ -2804,3 +2804,59 @@ class TestReviewRegressionFixes:
         dt = time.perf_counter() - t0
         assert len(out) == n // 2
         assert dt < 4.5, f"dense partial_supervision refinement for n={n} took {dt:.2f}s"
+
+    def test_dense_null_companion_supervision_uses_linear_memory(self):
+        # Astra round-21 #1: null-to-null partial_supervision pairs in a must-link component spanning
+        # many titled clusters must not be duplicated per label in _refine_conflicting_clusters
+        # (~93 MiB at n=160 before fix).
+        import tracemalloc
+
+        n = 160
+        papers = {f"t{i}": _paper(title=f"Unique Title {i}") for i in range(n)}
+        for i in range(n):
+            papers[f"n{i}"] = _paper(title=None)
+        ps = {(f"t{i}", "n0"): 0.0 for i in range(n)}
+        for i in range(n):
+            for j in range(i + 1, n):
+                ps[(f"n{i}", f"n{j}")] = 0.0
+        ds = PDData(papers, name="dense_null_comp_mem", mode="inference")
+        clusterer = Clusterer(FeaturizationInfo(), _ConstantClassifier(0.95), n_jobs=1)
+        clusterer.set_params({"eps": 0.5})
+        tracemalloc.start()
+        try:
+            out, _ = clusterer.predict({"b": list(papers)}, ds, partial_supervision=ps)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        assert len(out) == 1
+        assert peak < 15 * 1024 * 1024, f"dense null-companion supervision peaked at {peak / (1024 * 1024):.1f} MiB"
+
+    def test_incremental_boilerplate_distinct_pdfs_same_surname_stays_linear(self):
+        # Astra round-21 #2: boilerplate titles with matching surnames, years, and distinct PDF hashes
+        # must short-circuit via boiler_all in O(1) per paper instead of scanning every PDF bucket (~1.8s).
+        import time
+
+        n = 2000
+        papers = {
+            str(i): _paper(title="Book Reviews", authors=[("A", "Smith")], year=2020, pdf_hash=f"pdf_{i}")
+            for i in range(n)
+        }
+        ds = PDData(papers, name="inc_boiler_distinct_pdfs", mode="inference", cluster_seeds={"0": {"1": "require"}})
+        clusterer = Clusterer(FeaturizationInfo(), _ConstantClassifier(0.1), n_jobs=1)
+        clusterer.set_params({"eps": 0.5})
+        t0 = time.perf_counter()
+        out = clusterer.predict_incremental(list(ds.papers), ds)
+        dt = time.perf_counter() - t0
+        assert len(out) == 1 and len(next(iter(out.values()))) == n
+        assert dt < 1.0, f"incremental boilerplate distinct-PDF screening took {dt:.2f}s"
+
+        papers_split = {
+            "0": _paper(title="Book Reviews", authors=[("A", "Smith")], year=2020, pdf_hash="pdf_0"),
+            "1": _paper(title="Book Reviews", authors=[("A", "Smith")], year=2020, pdf_hash="pdf_1"),
+            "2": _paper(title="Book Reviews", authors=[("B", "Jones")], year=2020, pdf_hash="pdf_2"),
+        }
+        ds_split = PDData(
+            papers_split, name="inc_boiler_split", mode="inference", cluster_seeds={"0": {"1": "require"}}
+        )
+        out_split = clusterer.predict_incremental(["0", "1", "2"], ds_split)
+        assert {frozenset(v) for v in out_split.values()} == {frozenset({"0", "1"}), frozenset({"2"})}

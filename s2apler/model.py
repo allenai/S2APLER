@@ -136,9 +136,21 @@ def load_clusterer(path: Union[str, os.PathLike[str]]) -> "Clusterer":
 class _BoilerplateBucket:
     """Summary stats for boilerplate-titled records sharing a non-container PDF key (or None)."""
 
-    __slots__ = ("pids", "surnames", "missing_surname", "min_year", "max_year", "doi_sufs", "pmids", "pdfs", "ev")
+    __slots__ = (
+        "count",
+        "pids",
+        "surnames",
+        "missing_surname",
+        "min_year",
+        "max_year",
+        "doi_sufs",
+        "pmids",
+        "pdfs",
+        "ev",
+    )
 
     def __init__(self) -> None:
+        self.count: int = 0
         self.pids: List[str] = []
         self.surnames: Set[str] = set()
         self.missing_surname: bool = False
@@ -155,9 +167,13 @@ class _BoilerplateBucket:
         paper: Paper,
         ev_keys: Optional[FrozenSet[Tuple[str, str]]] = None,
         abs_words: Optional[FrozenSet[str]] = None,
+        *,
+        track_pid: bool = True,
     ) -> None:
-        was_empty = not self.pids
-        self.pids.append(pid)
+        was_empty = self.count == 0
+        self.count += 1
+        if track_pid:
+            self.pids.append(pid)
         if was_empty:
             self.ev = _BucketEvidence.from_paper(
                 ev_keys if ev_keys is not None else _exact_evidence_keys(paper),
@@ -192,12 +208,14 @@ class _BoilerplateBucket:
         if paper.pdf_hash:
             self.pdfs.add(paper.pdf_hash)
 
-    def merge_from(self, other: "_BoilerplateBucket") -> None:
-        if not self.pids:
-            self.ev = other.ev
+    def merge_from(self, other: "_BoilerplateBucket", *, track_pids: bool = True) -> None:
+        if self.count == 0:
+            self.ev = other.ev.copy() if other.ev is not None else None
         elif self.ev is not None and not self.ev.merge_from(other.ev):
             self.ev = None
-        self.pids.extend(other.pids)
+        self.count += other.count
+        if track_pids:
+            self.pids.extend(other.pids)
         self.surnames |= other.surnames
         self.missing_surname = self.missing_surname or other.missing_surname
         if other.max_year:
@@ -557,6 +575,7 @@ class _GroupConflictIndex:
         "non_notices",
         "non_notice_ev",
         "boiler_by_pdf",
+        "boiler_all",
     )
 
     def __init__(self) -> None:
@@ -582,6 +601,7 @@ class _GroupConflictIndex:
         self.non_notices: Optional[List[str]] = None
         self.non_notice_ev: Optional[_BucketEvidence] = None
         self.boiler_by_pdf: Optional[Dict[Optional[str], _BoilerplateBucket]] = None
+        self.boiler_all: Optional[_BoilerplateBucket] = None
 
     def all_pids(self) -> List[str]:
         if self.notices and self.non_notices:
@@ -723,16 +743,25 @@ class _GroupConflictIndex:
         if _is_boilerplate_title(paper.title):
             if self.boiler_by_pdf is None:
                 self.boiler_by_pdf = {}
+                self.boiler_all = _BoilerplateBucket()
+            assert self.boiler_all is not None
             pdf_key = paper.pdf_hash if paper.pdf_hash and paper.pdf_hash not in dataset.multi_doi_pdf_hashes else None
             bucket = self.boiler_by_pdf.get(pdf_key)
             if bucket is None:
                 bucket = _BoilerplateBucket()
                 self.boiler_by_pdf[pdf_key] = bucket
-            if not bucket.pids or bucket.ev is not None:
+            if (
+                bucket.count == 0
+                or bucket.ev is not None
+                or self.boiler_all.count == 0
+                or self.boiler_all.ev is not None
+            ):
                 ek, aw = _get_ev()
                 bucket.add(pid, paper, ek, aw)
+                self.boiler_all.add(pid, paper, ek, aw, track_pid=False)
             else:
                 bucket.add(pid, paper)
+                self.boiler_all.add(pid, paper, track_pid=False)
 
     def merge_from(self, other: "_GroupConflictIndex") -> None:
         if self.size == 0:
@@ -843,9 +872,13 @@ class _GroupConflictIndex:
                 if self.non_notice_ev is not None and not self.non_notice_ev.merge_from(other.non_notice_ev):
                     self.non_notice_ev = None
         if other.boiler_by_pdf:
+            assert other.boiler_all is not None
             if self.boiler_by_pdf is None:
                 self.boiler_by_pdf = other.boiler_by_pdf
+                self.boiler_all = other.boiler_all
             else:
+                assert self.boiler_all is not None
+                self.boiler_all.merge_from(other.boiler_all, track_pids=False)
                 for pdf_key, bucket in other.boiler_by_pdf.items():
                     dest_bucket = self.boiler_by_pdf.get(pdf_key)
                     if dest_bucket is None:
@@ -954,7 +987,13 @@ class _GroupConflictIndex:
                     if other_hash != paper.pdf_hash and _has_hit(pids):
                         return True
 
-        if self.boiler_by_pdf and _is_boilerplate_title(paper.title):
+        if (
+            self.boiler_by_pdf
+            and self.boiler_all is not None
+            and _is_boilerplate_title(paper.title)
+            and self.boiler_all.can_conflict_with_paper(paper)
+            and not _exempt_by(self.boiler_all.ev)
+        ):
             my_pdf = paper.pdf_hash if paper.pdf_hash and paper.pdf_hash not in dataset.multi_doi_pdf_hashes else None
             for other_pdf, bucket in self.boiler_by_pdf.items():
                 if my_pdf is not None and other_pdf == my_pdf:
@@ -1057,7 +1096,14 @@ class _GroupConflictIndex:
                     if _lists_conflict(list_a, list_b):
                         return True
 
-        if a.boiler_by_pdf and b.boiler_by_pdf:
+        if (
+            a.boiler_by_pdf
+            and b.boiler_by_pdf
+            and a.boiler_all is not None
+            and b.boiler_all is not None
+            and a.boiler_all.can_conflict_with_bucket(b.boiler_all)
+            and not (a.boiler_all.ev is not None and a.boiler_all.ev.exempts_bucket(b.boiler_all.ev))
+        ):
             for pdf_a, bucket_a in a.boiler_by_pdf.items():
                 for pdf_b, bucket_b in b.boiler_by_pdf.items():
                     if pdf_a is not None and pdf_a == pdf_b:
@@ -2746,6 +2792,8 @@ def _augmented_cluster_conflict_mask(
     dataset: PDData,
     partial_supervision: Dict[Tuple[str, str], Union[int, float]],
     ignore_cluster_seeds: bool = False,
+    *,
+    null_supervision: Optional[Dict[Tuple[str, str], Union[int, float]]] = None,
 ) -> Optional[np.ndarray]:
     """Evaluate conflicts for a titled cluster including null-title companions of mixed must-link components.
 
@@ -2837,11 +2885,12 @@ def _augmented_cluster_conflict_mask(
         if not diff.any():
             return
         i_hits, j_hits, ga, gb = i_hits[diff], j_hits[diff], ga[diff], gb[diff]
-        if partial_supervision:
+        null_sup = partial_supervision if null_supervision is None else null_supervision
+        if null_sup:
             keep = np.fromiter(
                 (
-                    (aug_pids[int(a)], aug_pids[int(b)]) not in partial_supervision
-                    and (aug_pids[int(b)], aug_pids[int(a)]) not in partial_supervision
+                    (aug_pids[int(a)], aug_pids[int(b)]) not in null_sup
+                    and (aug_pids[int(b)], aug_pids[int(a)]) not in null_sup
                     for a, b in zip(i_hits, j_hits)
                 ),
                 dtype=bool,
@@ -3085,42 +3134,20 @@ def _refine_conflicting_clusters(
         by_label[label].append(idx)
 
     n = len(titled_paper_ids)
-    # Partition partial_supervision by predicted cluster once per block so dense supervision stays
-    # O(|partial_supervision|) across all clusters instead of O(num_clusters * |partial_supervision|).
+    # Partition titled-titled partial_supervision by nonsingleton predicted cluster once per block
+    # so dense supervision stays O(|partial_supervision|) in both time and memory across all clusters.
+    # Pairs touching null-title companions are never duplicated per label; _augmented_cluster_conflict_mask
+    # checks them directly against the shared block partial_supervision dict in O(1).
     ps_by_label: Dict[int, Dict[Tuple[str, str], Union[int, float]]] = defaultdict(dict)
     if partial_supervision:
-        pid_to_label = dict(zip(titled_paper_ids, labels))
-        null_to_labels: Dict[str, Set[int]] = {}
-        if check_post_cluster_conflicts and must_link_ctx is not None and must_link_ctx.comp_nulls:
-            comp_labels: Dict[int, Set[int]] = defaultdict(set)
-            for pid, lbl in pid_to_label.items():
-                cid = must_link_ctx.titled_to_comp.get(pid)
-                if cid is not None:
-                    comp_labels[cid].add(lbl)
-            for cid, nulls in must_link_ctx.comp_nulls.items():
-                lbls = comp_labels.get(cid)
-                if lbls:
-                    for npid in nulls:
-                        null_to_labels[npid] = lbls
-        scope_pids = (
-            titled_paper_ids + [npid for nulls in must_link_ctx.comp_nulls.values() for npid in nulls]
-            if (check_post_cluster_conflicts and must_link_ctx is not None and must_link_ctx.comp_nulls)
-            else titled_paper_ids
-        )
-        canonical_ps = _canonical_block_supervision(scope_pids, partial_supervision)
-        for pair, dist_val in canonical_ps.items():
-            pa, pb = pair
-            la = pid_to_label.get(pa)
-            lb = pid_to_label.get(pb)
-            if la is not None and lb is not None:
-                if la == lb:
+        nonsingleton_labels = {lbl for lbl, pos in by_label.items() if len(pos) >= 2}
+        if nonsingleton_labels:
+            pid_to_label = dict(zip(titled_paper_ids, labels))
+            canonical_ps = _canonical_block_supervision(titled_paper_ids, partial_supervision)
+            for pair, dist_val in canonical_ps.items():
+                la = pid_to_label.get(pair[0])
+                if la is not None and la in nonsingleton_labels and la == pid_to_label.get(pair[1]):
                     ps_by_label[la][pair] = dist_val
-            elif null_to_labels:
-                la_set = {la} if la is not None else null_to_labels.get(pa)
-                lb_set = {lb} if lb is not None else null_to_labels.get(pb)
-                if la_set and lb_set:
-                    for common_lbl in la_set & lb_set:
-                        ps_by_label[common_lbl][pair] = dist_val
 
     refined: Optional[List[int]] = None
     next_label = max(labels, default=-1) + 1
@@ -3136,7 +3163,12 @@ def _refine_conflicting_clusters(
         if check_post_cluster_conflicts:
             if must_link_ctx is not None and must_link_ctx.titled_to_comp:
                 conflict_mask = _augmented_cluster_conflict_mask(
-                    member_pids, must_link_ctx, dataset, cluster_ps, ignore_cluster_seeds
+                    member_pids,
+                    must_link_ctx,
+                    dataset,
+                    cluster_ps,
+                    ignore_cluster_seeds,
+                    null_supervision=partial_supervision,
                 )
             else:
                 conflict_mask = _cluster_conflict_mask(member_pids, dataset, cluster_ps, ignore_cluster_seeds)
