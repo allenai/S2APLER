@@ -734,7 +734,7 @@ class _GroupConflictIndex:
         "work_ids",
         "group_ev",
         "pub_by_key",
-        "pub_sids",
+        "pub_sid_ev",
         "pub_ev",
         "pub_reprint",
         "strict_pub_keys",
@@ -759,8 +759,8 @@ class _GroupConflictIndex:
         self.single_pid: Optional[str] = None
         self.work_ids: Optional[Set[Tuple[str, str]]] = None
         self.group_ev: Optional[_BucketEvidence] = None
-        self.pub_by_key: Optional[Dict[str, List[str]]] = None
-        self.pub_sids: Optional[Dict[str, Set[str]]] = None
+        self.pub_by_key: Optional[Dict[str, Dict[str, List[str]]]] = None
+        self.pub_sid_ev: Optional[Dict[str, Dict[str, Optional[_BucketEvidence]]]] = None
         self.pub_ev: Optional[Dict[str, Optional[_BucketEvidence]]] = None
         self.pub_reprint: Optional[Dict[str, Optional[_PubReprintSummary]]] = None
         self.strict_pub_keys: Optional[Set[str]] = None
@@ -842,18 +842,39 @@ class _GroupConflictIndex:
                 if key:
                     if self.pub_by_key is None:
                         self.pub_by_key = {}
-                        self.pub_sids = {}
                         self.pub_ev = {}
                         self.pub_reprint = {}
-                    assert self.pub_sids is not None and self.pub_ev is not None and self.pub_reprint is not None
+                    assert self.pub_ev is not None and self.pub_reprint is not None
                     is_new_pub = key not in self.pub_by_key
-                    self.pub_by_key.setdefault(key, []).append(pid)
-                    self.pub_sids.setdefault(key, set()).add(sid)
+                    by_sid = self.pub_by_key.setdefault(key, {})
                     if is_new_pub:
+                        by_sid[sid] = [pid]
                         ek, aw = _get_ev()
                         self.pub_ev[key] = _BucketEvidence.from_paper(ek, aw)
                         self.pub_reprint[key] = _PubReprintSummary.from_paper(paper)
                     else:
+                        if sid not in by_sid:
+                            if len(by_sid) == 1:
+                                first_sid = next(iter(by_sid))
+                                if self.pub_sid_ev is None:
+                                    self.pub_sid_ev = {}
+                                first_ev = self.pub_ev[key]
+                                self.pub_sid_ev[key] = {first_sid: first_ev.copy() if first_ev is not None else None}
+                            by_sid[sid] = [pid]
+                            if self.pub_sid_ev is not None and key in self.pub_sid_ev:
+                                if len(by_sid) > 32:
+                                    self.pub_sid_ev.pop(key, None)
+                                else:
+                                    ek, aw = _get_ev()
+                                    self.pub_sid_ev[key][sid] = _BucketEvidence.from_paper(ek, aw)
+                        else:
+                            by_sid[sid].append(pid)
+                            if self.pub_sid_ev is not None and key in self.pub_sid_ev:
+                                cur_sev = self.pub_sid_ev[key][sid]
+                                if cur_sev is not None:
+                                    ek, aw = _get_ev()
+                                    if not cur_sev.add_paper(ek, aw):
+                                        self.pub_sid_ev[key][sid] = None
                         cur_ev = self.pub_ev[key]
                         if cur_ev is not None:
                             ek, aw = _get_ev()
@@ -954,25 +975,66 @@ class _GroupConflictIndex:
         if other.pub_by_key:
             if self.pub_by_key is None:
                 self.pub_by_key = other.pub_by_key
-                self.pub_sids = other.pub_sids
+                self.pub_sid_ev = other.pub_sid_ev
                 self.pub_ev = other.pub_ev
                 self.pub_reprint = other.pub_reprint
             else:
                 assert (
-                    self.pub_sids is not None
-                    and other.pub_sids is not None
-                    and self.pub_ev is not None
+                    self.pub_ev is not None
                     and other.pub_ev is not None
                     and self.pub_reprint is not None
                     and other.pub_reprint is not None
                 )
-                for key, pids in other.pub_by_key.items():
+                for key, oth_by_sid in other.pub_by_key.items():
                     if key not in self.pub_by_key:
-                        self.pub_by_key[key] = pids
+                        self.pub_by_key[key] = oth_by_sid
+                        if other.pub_sid_ev is not None and key in other.pub_sid_ev:
+                            if self.pub_sid_ev is None:
+                                self.pub_sid_ev = {}
+                            self.pub_sid_ev[key] = other.pub_sid_ev[key]
                         self.pub_ev[key] = other.pub_ev.get(key)
                         self.pub_reprint[key] = other.pub_reprint.get(key)
                     else:
-                        self.pub_by_key[key].extend(pids)
+                        dest_by_sid = self.pub_by_key[key]
+                        will_multi = (
+                            len(dest_by_sid) > 1 or len(oth_by_sid) > 1 or dest_by_sid.keys() != oth_by_sid.keys()
+                        )
+                        too_many_sids = len(dest_by_sid) + len(oth_by_sid) > 32
+                        if will_multi and not too_many_sids:
+                            if self.pub_sid_ev is None:
+                                self.pub_sid_ev = {}
+                            if key not in self.pub_sid_ev and len(dest_by_sid) == 1:
+                                first_sid = next(iter(dest_by_sid))
+                                first_ev = self.pub_ev[key]
+                                self.pub_sid_ev[key] = {first_sid: first_ev.copy() if first_ev is not None else None}
+                            dest_sevs = self.pub_sid_ev.get(key)
+                            oth_sevs = other.pub_sid_ev.get(key) if other.pub_sid_ev is not None else None
+                            for sid, pids in oth_by_sid.items():
+                                oth_sev = (
+                                    oth_sevs.get(sid)
+                                    if oth_sevs is not None
+                                    else (other.pub_ev.get(key) if len(oth_by_sid) == 1 else None)
+                                )
+                                if sid not in dest_by_sid:
+                                    dest_by_sid[sid] = pids
+                                    if dest_sevs is not None:
+                                        dest_sevs[sid] = oth_sev.copy() if oth_sev is not None else None
+                                else:
+                                    dest_by_sid[sid].extend(pids)
+                                    if dest_sevs is not None:
+                                        cur_sev = dest_sevs.get(sid)
+                                        if cur_sev is not None and not cur_sev.merge_from(oth_sev):
+                                            dest_sevs[sid] = None
+                            if len(dest_by_sid) > 32:
+                                self.pub_sid_ev.pop(key, None)
+                        else:
+                            if self.pub_sid_ev is not None and too_many_sids:
+                                self.pub_sid_ev.pop(key, None)
+                            for sid, pids in oth_by_sid.items():
+                                if sid not in dest_by_sid:
+                                    dest_by_sid[sid] = pids
+                                else:
+                                    dest_by_sid[sid].extend(pids)
                         cur_ev = self.pub_ev[key]
                         if cur_ev is not None and not cur_ev.merge_from(other.pub_ev.get(key)):
                             self.pub_ev[key] = None
@@ -981,8 +1043,6 @@ class _GroupConflictIndex:
                         if cur_rep is not None:
                             if oth_rep is None or not cur_rep.merge_from(oth_rep):
                                 self.pub_reprint[key] = None
-                for key, sids in other.pub_sids.items():
-                    self.pub_sids.setdefault(key, set()).update(sids)
         if other.strict_pub_keys:
             if self.strict_pub_keys is None:
                 self.strict_pub_keys = set(other.strict_pub_keys)
@@ -1120,16 +1180,21 @@ class _GroupConflictIndex:
                         or (self.strict_pub_keys is not None and key in self.strict_pub_keys)
                     )
                 ):
-                    assert self.pub_sids is not None and self.pub_ev is not None and self.pub_reprint is not None
-                    sids = self.pub_sids[key]
-                    if len(sids) > 1 or sid not in sids:
+                    assert self.pub_ev is not None and self.pub_reprint is not None
+                    by_sid = self.pub_by_key[key]
+                    if len(by_sid) > 1 or sid not in by_sid:
                         pub_rep = self.pub_reprint.get(key)
                         if pub_rep is not None and pub_rep.exempts_paper(paper):
                             pass
                         elif _exempt_by(self.pub_ev.get(key)):
                             pass
-                        elif _has_hit(self.pub_by_key[key]):
-                            return True
+                        else:
+                            sid_evs = self.pub_sid_ev.get(key) if self.pub_sid_ev is not None else None
+                            for other_sid, pids in by_sid.items():
+                                if other_sid != sid:
+                                    sev = sid_evs.get(other_sid) if sid_evs is not None else None
+                                    if not _exempt_by(sev) and _has_hit(pids):
+                                        return True
 
         dsuf = _doi_suffix(paper)
         if (
@@ -1208,26 +1273,35 @@ class _GroupConflictIndex:
 
         if a.pub_by_key and b.pub_by_key and (a.strict_pub_keys or b.strict_pub_keys):
             assert (
-                a.pub_sids is not None
-                and b.pub_sids is not None
-                and a.pub_ev is not None
+                a.pub_ev is not None
                 and b.pub_ev is not None
                 and a.pub_reprint is not None
                 and b.pub_reprint is not None
             )
             for key in a.pub_by_key.keys() & b.pub_by_key.keys():
                 if (a.strict_pub_keys and key in a.strict_pub_keys) or (b.strict_pub_keys and key in b.strict_pub_keys):
-                    sa, sb = a.pub_sids[key], b.pub_sids[key]
-                    if len(sa) > 1 or len(sb) > 1 or sa != sb:
+                    by_a, by_b = a.pub_by_key[key], b.pub_by_key[key]
+                    if len(by_a) > 1 or len(by_b) > 1 or by_a.keys() != by_b.keys():
                         rep_a = a.pub_reprint.get(key)
                         rep_b = b.pub_reprint.get(key)
                         if rep_a is not None and rep_b is not None and rep_a.exempts_summary(rep_b):
                             continue
                         ev_a = a.pub_ev.get(key)
-                        if ev_a is not None and ev_a.exempts_bucket(b.pub_ev.get(key)):
+                        ev_b = b.pub_ev.get(key)
+                        if ev_a is not None and ev_a.exempts_bucket(ev_b):
                             continue
-                        if _lists_conflict(a.pub_by_key[key], b.pub_by_key[key]):
-                            return True
+                        sev_a = a.pub_sid_ev.get(key) if a.pub_sid_ev is not None else None
+                        sev_b = b.pub_sid_ev.get(key) if b.pub_sid_ev is not None else None
+                        for sid_a, pids_a in by_a.items():
+                            eva = sev_a.get(sid_a) if sev_a is not None else ev_a
+                            for sid_b, pids_b in by_b.items():
+                                if sid_a == sid_b:
+                                    continue
+                                evb = sev_b.get(sid_b) if sev_b is not None else ev_b
+                                if eva is not None and eva.exempts_bucket(evb):
+                                    continue
+                                if _lists_conflict(pids_a, pids_b):
+                                    return True
 
         if (
             a.doi_by_suffix
@@ -2090,9 +2164,9 @@ def _join_clusters_by_ids(
         boiler_pdfs_all: Set[Optional[str]] = set()
 
         for g in gs:
-            if g.pub_sids:
-                for k, sids in g.pub_sids.items():
-                    pub_sids_all[k].update(sids)
+            if g.pub_by_key:
+                for k, by_sid in g.pub_by_key.items():
+                    pub_sids_all[k].update(by_sid)
             if g.strict_pub_keys:
                 strict_pub_all |= g.strict_pub_keys
             if g.doi_by_suffix and g.doi_meta is not None:
@@ -3064,10 +3138,15 @@ def _augmented_cluster_conflict_mask(
             count=len(i_arr),
         )
 
-    seen_multi_pairs: Set[Tuple[int, int]] = set()
+    n_gids = len(gid_to_titled)
+    seen_multi: Optional[np.ndarray] = None
+    gid_sizes = np.asarray([len(ts) for ts in gid_to_titled], dtype=np.int32)
+    gid_arrs: Optional[List[np.ndarray]] = None
+    small_pad: Optional[np.ndarray] = None
+    small_cap = 8
 
     def _project_hits(i_hits: np.ndarray, j_hits: np.ndarray) -> None:
-        nonlocal conflict_mask
+        nonlocal conflict_mask, seen_multi, gid_arrs, small_pad
         ga = owner_gid[i_hits]
         gb = owner_gid[j_hits]
         diff = ga != gb
@@ -3096,7 +3175,8 @@ def _augmented_cluster_conflict_mask(
             conflict_mask[condensed_offsets(np.minimum(ia, ib), np.maximum(ia, ib), m)] = True
             return
         # Keep single-titled x single-titled hits fully vectorized even when a multi-titled
-        # component exists in the same cluster; only expand the small subset touching multi-titled gids.
+        # component exists in the same cluster; deduplicate multi-titled component pairs in a
+        # compact boolean bitmap and vectorize small-component expansions.
         is_multi = multi_gid_mask[ga] | multi_gid_mask[gb]
         single_mask = ~is_multi
         if single_mask.any():
@@ -3104,15 +3184,44 @@ def _augmented_cluster_conflict_mask(
             ib = gid_first_titled[gb[single_mask]]
             conflict_mask[condensed_offsets(np.minimum(ia, ib), np.maximum(ia, ib), m)] = True
         if is_multi.any():
-            for g1, g2 in zip(ga[is_multi].tolist(), gb[is_multi].tolist()):
-                pair = (g1, g2) if g1 < g2 else (g2, g1)
-                if pair in seen_multi_pairs:
-                    continue
-                seen_multi_pairs.add(pair)
-                arr1 = np.asarray(gid_to_titled[pair[0]], dtype=np.int64)
-                arr2 = np.asarray(gid_to_titled[pair[1]], dtype=np.int64)
-                for offs in _cross_condensed_offset_chunks(arr1, arr2, m):
-                    conflict_mask[offs] = True
+            if seen_multi is None:
+                seen_multi = np.zeros(n_gids * (n_gids - 1) // 2, dtype=bool)
+            g_lo = np.minimum(ga[is_multi], gb[is_multi]).astype(np.int64, copy=False)
+            g_hi = np.maximum(ga[is_multi], gb[is_multi]).astype(np.int64, copy=False)
+            g_off = condensed_offsets(g_lo, g_hi, n_gids)
+            unseen = ~seen_multi[g_off]
+            if unseen.any():
+                new_off = np.unique(g_off[unseen])
+                seen_multi[new_off] = True
+                ng1, ng2 = _condensed_offsets_to_pairs(new_off, n_gids)
+                both_small = (gid_sizes[ng1] <= small_cap) & (gid_sizes[ng2] <= small_cap)
+                if both_small.any():
+                    if small_pad is None:
+                        max_s = int(gid_sizes[gid_sizes <= small_cap].max())
+                        small_pad = np.full((n_gids, max_s), -1, dtype=np.int64)
+                        for g_idx, ts in enumerate(gid_to_titled):
+                            if len(ts) <= max_s:
+                                small_pad[g_idx, : len(ts)] = ts
+                    s1 = ng1[both_small]
+                    s2 = ng2[both_small]
+                    w = small_pad.shape[1]
+                    pair_chunk = max(1, 65_536 // (w * w))
+                    for p0 in range(0, len(s1), pair_chunk):
+                        p1 = min(len(s1), p0 + pair_chunk)
+                        a_mat = small_pad[s1[p0:p1]]
+                        b_mat = small_pad[s2[p0:p1]]
+                        a_exp = np.broadcast_to(a_mat[:, :, None], (p1 - p0, w, w))
+                        b_exp = np.broadcast_to(b_mat[:, None, :], (p1 - p0, w, w))
+                        valid = (a_exp >= 0) & (b_exp >= 0)
+                        ia_v = a_exp[valid]
+                        ib_v = b_exp[valid]
+                        conflict_mask[condensed_offsets(np.minimum(ia_v, ib_v), np.maximum(ia_v, ib_v), m)] = True
+                if (~both_small).any():
+                    if gid_arrs is None:
+                        gid_arrs = [np.asarray(ts, dtype=np.int64) for ts in gid_to_titled]
+                    for g1, g2 in zip(ng1[~both_small].tolist(), ng2[~both_small].tolist()):
+                        for offs in _cross_condensed_offset_chunks(gid_arrs[g1], gid_arrs[g2], m):
+                            conflict_mask[offs] = True
 
     max_chunk = 65_536
     chunk_i = max(1, max_chunk // max(1, m))

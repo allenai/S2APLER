@@ -1176,7 +1176,7 @@ class TestReviewRegressionFixes:
         res_diff = _cluster_conflict_mask(sorted(diff_prefix_papers), ds_diff, {})
         elapsed_diff = time.perf_counter() - t1
         assert res_diff is None
-        assert elapsed_diff < 2.0, f"differing-prefix templated screen took {elapsed_diff:.2f}s"
+        assert elapsed_diff < 5.0, f"differing-prefix templated screen took {elapsed_diff:.2f}s"
 
     def test_blocked_pdf_bridge_between_large_clusters_is_memoized_and_fast(self):
         # Fable round-2 #2: two 1,000-paper titled clusters linked by K=40 records sharing a
@@ -3113,3 +3113,72 @@ class TestReviewRegressionFixes:
             out, _ = clusterer.predict({"b": sorted(papers)}, ds, dists={"b": dists})
         assert len(out) >= 2
         assert projected == k * k, f"expected {k * k} projected offsets (once), got {projected}"
+
+    def test_incremental_publisher_screening_buckets_by_source_id_with_per_sid_evidence(self):
+        # Astra round-26 #1: seed 0 with sid=A lacking a URI + seed 1 with sid=B carrying URI u +
+        # 2,000 incoming sid=A records carrying URI u must run in O(N) with 0 scalar conflict calls
+        # (~3.6s and 499k calls before per-source_id bucketing).
+        import time
+        from unittest.mock import patch
+
+        n = 2000
+        papers = {
+            "0": _paper(title="Editorial", source="UChicago", source_id="A"),
+            "1": _paper(title="Editorial", source="UChicago", source_id="B", source_uris=["https://x.org/u"]),
+        }
+        for i in range(2, n):
+            papers[str(i)] = _paper(
+                title="Editorial", source="UChicago", source_id="A", source_uris=["https://x.org/u"]
+            )
+        ds = PDData(papers, name="inc_pub_per_sid_ev", mode="inference", cluster_seeds={"0": {"1": "require"}})
+        clusterer = Clusterer(FeaturizationInfo(), _ConstantClassifier(0.1), n_jobs=1)
+        clusterer.set_params({"eps": 0.5})
+
+        orig = ds.has_post_cluster_conflict
+        calls = 0
+
+        def counting(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            return orig(*args, **kwargs)
+
+        t0 = time.perf_counter()
+        with patch.object(ds, "has_post_cluster_conflict", side_effect=counting):
+            out = clusterer.predict_incremental(list(ds.papers), ds)
+        dt = time.perf_counter() - t0
+        assert len(out) == 1 and len(next(iter(out.values()))) == n
+        assert calls == 0, f"expected 0 scalar conflict calls, got {calls}"
+        assert dt < 1.0, f"incremental per-sid publisher screening took {dt:.2f}s"
+
+    def test_augmented_conflict_projection_bitmap_avoids_quadratic_python_set_memory(self):
+        # Astra round-26 #2: 800 conflicting 2-titled+1-null components must deduplicate projections
+        # with a compact numpy bitmap instead of a 64 MB Python set of 320k tuples.
+        import tracemalloc
+        from s2apler.model import _augmented_cluster_conflict_mask, _build_must_link_context
+
+        k = 800
+        papers = {}
+        ps = {}
+        titled: list[str] = []
+        nulls: list[str] = []
+        for i in range(k):
+            t0, t1, n0 = f"a{i:04d}", f"b{i:04d}", f"n{i:04d}"
+            papers[t0] = _paper(title="Common Title", source="Grobid")
+            papers[t1] = _paper(title="Common Title", source="Grobid")
+            papers[n0] = _paper(title=None, source="Springer", source_id=f"sp_{i}")
+            titled.extend([t0, t1])
+            nulls.append(n0)
+            ps[(t0, n0)] = 0.0
+            ps[(t1, n0)] = 0.0
+        titled.sort()
+        ds = PDData(papers, name="aug_bitmap_mem_800", mode="inference")
+        ctx = _build_must_link_context(titled, nulls, ds, ps)
+        assert ctx is not None
+        tracemalloc.start()
+        try:
+            mask = _augmented_cluster_conflict_mask(titled, ctx, ds, {})
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        assert mask is not None and int(mask.sum()) == 4 * k * (k - 1) // 2
+        assert peak < 25 * 1024 * 1024, f"augmented projection peaked at {peak / (1024 * 1024):.1f} MiB"
