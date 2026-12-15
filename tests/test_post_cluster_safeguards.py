@@ -2072,3 +2072,127 @@ class TestReviewRegressionFixes:
             )
             pred, _ = clusterer.predict({"b": list(papers)}, ds)
             assert {frozenset(g) for g in pred.values()} == {frozenset({k}) for k in papers}
+
+    def test_zero_distance_supervision_respects_singleton_and_cross_block_require_seeds(self):
+        # Astra round-12 #1: a titled paper inheriting a require seed via ps=0 must stay separate
+        # from a titled paper carrying a singleton or cross-block require seed on the same PDF.
+        clusterer = Clusterer(
+            FeaturizationInfo(),
+            _ConstantClassifier(0.9),
+            n_jobs=1,
+            use_default_constraints_as_supervision=True,
+        )
+        clusterer.set_params({"eps": 0.5})
+
+        papers_single = {
+            "a": _paper(source="Grobid", pdf_hash="h"),
+            "b": _paper(source="Grobid", pdf_hash="h"),
+            "x": _paper(title=None),
+            "y": _paper(title=None),
+        }
+        ds_single = PDData(
+            papers_single,
+            cluster_seeds={"x": {"y": "require"}, "b": {"b": "require"}},
+            name="singleton_req_ps0",
+            mode="inference",
+        )
+        pred_single, _ = clusterer.predict(
+            {"blk": ["a", "b", "x", "y"]}, ds_single, partial_supervision={("a", "x"): 0.0}
+        )
+        assert {frozenset(g) for g in pred_single.values()} == {frozenset({"a", "x", "y"}), frozenset({"b"})}
+
+        papers_cross = {
+            "a": _paper(source="Grobid", pdf_hash="h"),
+            "b": _paper(source="Grobid", pdf_hash="h"),
+            "x": _paper(title=None),
+            "y": _paper(title=None),
+            "c": _paper(title="Other Block", source="Grobid"),
+        }
+        ds_cross = PDData(
+            papers_cross,
+            cluster_seeds={"x": {"y": "require"}, "b": {"c": "require"}},
+            name="cross_block_req_ps0",
+            mode="inference",
+        )
+        pred_cross, _ = clusterer.predict(
+            {"blk1": ["a", "b", "x", "y"], "blk2": ["c"]}, ds_cross, partial_supervision={("a", "x"): 0.0}
+        )
+        assert {frozenset(g) for g in pred_cross.values()} == {
+            frozenset({"a", "x", "y"}),
+            frozenset({"b"}),
+            frozenset({"c"}),
+        }
+
+    def test_conflicting_titleless_members_of_separate_must_link_components_stay_apart(self):
+        # Astra round-12 #2: two titled Grobid records sharing PDF h (or low model distance), each
+        # must-linked to a conflicting titleless Springer record, must stay {a, x} and {b, y}.
+        for mode in ("ps0_pdf", "req_dont_merge_false", "ps0_classifier", "multi_titled_mixed"):
+            clusterer = Clusterer(
+                FeaturizationInfo(),
+                _ConstantClassifier(0.1 if mode == "ps0_classifier" else 0.9),
+                n_jobs=1,
+                use_default_constraints_as_supervision=True,
+                dont_merge_cluster_seeds=(mode != "req_dont_merge_false"),
+            )
+            clusterer.set_params({"eps": 0.5})
+            pdf = None if mode == "ps0_classifier" else "h"
+            papers = {
+                "a": _paper(source="Grobid", pdf_hash=pdf),
+                "b": _paper(source="Grobid", pdf_hash=pdf),
+                "x": _paper(title=None, source="Springer", source_id="X"),
+                "y": _paper(title=None, source="Springer", source_id="Y"),
+            }
+            seeds = None
+            psup: dict[tuple[str, str], int | float] = {("a", "x"): 0.0, ("b", "y"): 0.0}
+            expected = {frozenset({"a", "x"}), frozenset({"b", "y"})}
+            if mode == "req_dont_merge_false":
+                seeds = {"a": {"x": "require"}, "b": {"y": "require"}}
+                psup = {}
+            elif mode == "multi_titled_mixed":
+                papers["c"] = _paper(source="Grobid", pdf_hash="h")
+                papers["d"] = _paper(source="Grobid", pdf_hash="h")
+                psup = {("a", "x"): 0.0, ("c", "x"): 0.0, ("b", "y"): 0.0, ("d", "y"): 0.0}
+                expected = {frozenset({"a", "c", "x"}), frozenset({"b", "d", "y"})}
+            ds = PDData(papers, cluster_seeds=seeds, name=f"mixed_null_conflict_{mode}", mode="inference")
+            assert ds.has_post_cluster_conflict("x", "y")
+            pred, _ = clusterer.predict({"blk": list(papers)}, ds, partial_supervision=psup)
+            assert {frozenset(g) for g in pred.values()} == expected
+
+    def test_many_mixed_title_springer_require_groups_avoid_quadratic_conflict_sets(self):
+        # Astra round-12 #3: 1,280 mixed titled+titleless Springer require pairs must not materialize
+        # O(N^2) component conflict adjacency sets (~160 MiB / ~13s).
+        import time
+        import tracemalloc
+
+        n = 1280
+        a = [f"a{i}" for i in range(n)]
+        b = [f"b{i}" for i in range(n)]
+        papers = {
+            pid: _paper(title="Editorial" if pid.startswith("a") else None, source="Springer", source_id=pid)
+            for pid in a + b
+        }
+        seeds = {x: {y: "require"} for x, y in zip(a, b)}
+        ds = PDData(papers, cluster_seeds=seeds, name="many_mixed_springer_req", mode="inference")
+        clusterer = Clusterer(
+            FeaturizationInfo(),
+            _ConstantClassifier(0.9),
+            n_jobs=1,
+            use_default_constraints_as_supervision=True,
+        )
+        clusterer.set_params({"eps": 0.5})
+        blocks = ds.get_blocks()
+        bkey = next(k for k in blocks if k is not None)
+        dists = {bkey: np.full(n * (n - 1) // 2, 10000.0, dtype=np.float16)}
+
+        tracemalloc.start()
+        t0 = time.perf_counter()
+        try:
+            pred, _ = clusterer.predict(blocks, ds, dists=dists)
+            dt = time.perf_counter() - t0
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+
+        assert {frozenset(g) for g in pred.values()} == {frozenset({x, y}) for x, y in zip(a, b)}
+        assert peak < 25 * 1024 * 1024, f"mixed require groups peaked at {peak / (1024 * 1024):.1f} MiB"
+        assert dt < 5.0, f"mixed require groups took {dt:.2f}s"

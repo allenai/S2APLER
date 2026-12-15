@@ -666,7 +666,47 @@ def _reattach_conflicts(
     return False
 
 
-def _propagated_cannot_links(
+class _MustLinkContext:
+    """Compact O(|block| + |direct_cannot|) must-link constraints for one block.
+
+    - comp_of / comp_cannot_adj: ONLY explicit direct cannot-links (disallow seeds and
+      partial_supervision >= LARGE_DISTANCE) lifted to must-link component IDs.
+      Memory is strictly O(|direct_cannot|), never quadratic in block or seed count.
+    - inherited_req_seeds: maps paper_id -> require-seed ID inherited from its must-link
+      component when paper_id does not already carry that require seed directly.
+    - titled_to_comp / comp_titled / comp_nulls: linear O(|block|) mapping between titled
+      papers and their must-link component's titled siblings / null-title companions so
+      _refine_conflicting_clusters and _join_clusters_by_ids enforce mixed-component
+      conflicts without materializing O(N^2) adjacency sets.
+    """
+
+    __slots__ = (
+        "comp_of",
+        "comp_cannot_adj",
+        "inherited_req_seeds",
+        "titled_to_comp",
+        "comp_titled",
+        "comp_nulls",
+    )
+
+    def __init__(
+        self,
+        comp_of: Dict[str, int],
+        comp_cannot_adj: Dict[int, Set[int]],
+        inherited_req_seeds: Dict[str, int],
+        titled_to_comp: Dict[str, int],
+        comp_titled: Dict[int, List[str]],
+        comp_nulls: Dict[int, List[str]],
+    ) -> None:
+        self.comp_of = comp_of
+        self.comp_cannot_adj = comp_cannot_adj
+        self.inherited_req_seeds = inherited_req_seeds
+        self.titled_to_comp = titled_to_comp
+        self.comp_titled = comp_titled
+        self.comp_nulls = comp_nulls
+
+
+def _build_must_link_context(
     titled_paper_ids: List[str],
     null_title_paper_ids: List[str],
     dataset: PDData,
@@ -675,13 +715,8 @@ def _propagated_cannot_links(
     dont_merge_cluster_seeds: bool = True,
     ignore_cluster_seeds: bool = False,
     check_null_title_conflicts: bool = True,
-) -> Optional[Tuple[Dict[str, int], Dict[int, Set[int]]]]:
-    """Build compact O(|seeds|) component-level cannot-links implied by must-links + cannot-links.
-
-    Returns (comp_of, comp_cannot_adj) where comp_of maps each participating paper to its must-link
-    component ID and comp_cannot_adj[ca] lists component IDs that cannot merge with ca. Avoids
-    materializing O(|comp_a| * |comp_b|) or O(|require_groups|^2) pair sets.
-    """
+) -> Optional[_MustLinkContext]:
+    """Build compact O(|block| + |direct_cannot|) must-link context for one block."""
     has_req = (not ignore_cluster_seeds) and bool(dataset.cluster_seeds_require)
     has_dis = bool(dataset.cluster_seeds_disallow)
     has_ps = bool(partial_supervision)
@@ -702,6 +737,8 @@ def _propagated_cannot_links(
                 direct_cannot.add((pa, pb) if pa < pb else (pb, pa))
 
     ml_parent: Dict[str, str] = {}
+    root_req_seed: Dict[str, int] = {}
+    req_map = dataset.cluster_seeds_require
 
     def _find(x: str) -> str:
         while ml_parent[x] != x:
@@ -709,22 +746,36 @@ def _propagated_cannot_links(
             x = ml_parent[x]
         return x
 
+    def _ensure(pid: str) -> None:
+        if pid not in ml_parent:
+            ml_parent[pid] = pid
+            if dont_merge_cluster_seeds and req_map:
+                seed = req_map.get(pid)
+                if seed is not None:
+                    root_req_seed[pid] = seed
+
     def _union(pa: str, pb: str) -> None:
         key = (pa, pb) if pa < pb else (pb, pa)
         if key in direct_cannot:
             return
-        if pa not in ml_parent:
-            ml_parent[pa] = pa
-        if pb not in ml_parent:
-            ml_parent[pb] = pb
+        _ensure(pa)
+        _ensure(pb)
         ra, rb = _find(pa), _find(pb)
-        if ra != rb:
-            ml_parent[rb] = ra
+        if ra == rb:
+            return
+        if dont_merge_cluster_seeds and req_map:
+            sa, sb = root_req_seed.get(ra), root_req_seed.get(rb)
+            if sa is not None and sb is not None and sa != sb:
+                return
+            if sa is None and sb is not None:
+                root_req_seed[ra] = sb
+            root_req_seed.pop(rb, None)
+        ml_parent[rb] = ra
 
     if has_req:
         req_groups: Dict[int, List[str]] = defaultdict(list)
         for pid in block_paper_ids:
-            cid = dataset.cluster_seeds_require.get(pid)
+            cid = req_map.get(pid)
             if cid is not None:
                 req_groups[cid].append(pid)
         for pids in req_groups.values():
@@ -743,8 +794,8 @@ def _propagated_cannot_links(
 
     root_to_cid: Dict[str, int] = {}
     comp_sizes: Dict[int, int] = defaultdict(int)
-    comp_has_titled: Set[int] = set()
-    comp_null_members: Dict[int, List[str]] = defaultdict(list)
+    comp_titled_all: Dict[int, List[str]] = defaultdict(list)
+    comp_null_all: Dict[int, List[str]] = defaultdict(list)
     for pid in ml_parent:
         r = _find(pid)
         cid = root_to_cid.get(r)
@@ -753,9 +804,9 @@ def _propagated_cannot_links(
             root_to_cid[r] = cid
         comp_sizes[cid] += 1
         if pid in titled_set:
-            comp_has_titled.add(cid)
+            comp_titled_all[cid].append(pid)
         else:
-            comp_null_members[cid].append(pid)
+            comp_null_all[cid].append(pid)
 
     comp_cannot_adj: Dict[int, Set[int]] = defaultdict(set)
     singleton_cids: Dict[str, int] = {}
@@ -781,78 +832,55 @@ def _propagated_cannot_links(
         comp_cannot_adj[ca].add(cb)
         comp_cannot_adj[cb].add(ca)
 
-    # If a non-seeded titled paper is zero-linked to a require-seeded paper, keep it apart from
-    # titled papers carrying a different require seed (only touches titled papers with distinct seeds,
-    # never enumerating O(|require_groups|^2) over titleless require groups).
-    if dont_merge_cluster_seeds and has_req and ps_zero_linked and titled_paper_ids:
-        titled_seed_to_cids: Dict[int, Set[int]] = defaultdict(set)
-        inherited_titled_cids: Dict[int, Set[int]] = defaultdict(set)
-        comp_req_seeds: Dict[int, Set[int]] = defaultdict(set)
+    inherited_req_seeds: Dict[str, int] = {}
+    if dont_merge_cluster_seeds and ps_zero_linked and req_map:
         for pid in ml_parent:
-            seed = dataset.cluster_seeds_require.get(pid)
-            if seed is not None:
-                comp_req_seeds[root_to_cid[_find(pid)]].add(seed)
-        for pid in titled_paper_ids:
-            if pid in ml_parent:
-                cid = root_to_cid[_find(pid)]
-                seeds = comp_req_seeds.get(cid)
-                if seeds:
-                    for seed in seeds:
-                        titled_seed_to_cids[seed].add(cid)
-                    if pid not in dataset.cluster_seeds_require:
-                        inherited_titled_cids[cid].update(seeds)
-        for cid, my_seeds in inherited_titled_cids.items():
-            for other_seed, other_cids in titled_seed_to_cids.items():
-                if other_seed in my_seeds:
-                    continue
-                for other_cid in other_cids:
-                    if other_cid != cid:
-                        comp_cannot_adj[cid].add(other_cid)
-                        comp_cannot_adj[other_cid].add(cid)
+            seed = root_req_seed.get(_find(pid))
+            if seed is not None and req_map.get(pid) != seed:
+                inherited_req_seeds[pid] = seed
 
-    # If a null-title paper c is must-linked to a titled paper b, and c has a post-cluster conflict
-    # with another titled paper a outside c's component, keep a separate from b during titled clustering
-    # so the final null-title must-link pass cannot unite conflicting (a, c).
+    comp_nulls: Dict[int, List[str]] = {}
     if (
         check_null_title_conflicts
         and titled_paper_ids
-        and comp_null_members
+        and comp_null_all
         and hasattr(dataset, "has_post_cluster_conflict")
     ):
-        mixed_nulls = [
-            (cid, null_pid)
-            for cid, null_pids in comp_null_members.items()
-            if cid in comp_has_titled
-            for null_pid in null_pids
-        ]
-        if mixed_nulls:
-            titled_idx = _GroupConflictIndex()
-            for t_pid in titled_paper_ids:
-                titled_idx.add(t_pid, dataset)
-            for cid, null_pid in mixed_nulls:
-                if not titled_idx.conflicts_with_paper(null_pid, dataset, ignore_cluster_seeds=ignore_cluster_seeds):
-                    continue
-                for t_pid in titled_paper_ids:
-                    if t_pid in ml_parent and root_to_cid[_find(t_pid)] == cid:
-                        continue
-                    if dataset.has_post_cluster_conflict(t_pid, null_pid):
-                        ca = _cid_for(t_pid)
-                        if ca != cid:
-                            comp_cannot_adj[ca].add(cid)
-                            comp_cannot_adj[cid].add(ca)
+        for cid, null_pids in comp_null_all.items():
+            if cid in comp_titled_all:
+                comp_nulls[cid] = null_pids
 
-    if not comp_cannot_adj:
+    comp_titled: Dict[int, List[str]] = {}
+    for cid, t_pids in comp_titled_all.items():
+        if len(t_pids) >= 2 and (cid in comp_null_all or ps_zero_linked):
+            comp_titled[cid] = t_pids
+
+    titled_to_comp: Dict[str, int] = {}
+    for cid in set(comp_nulls) | set(comp_titled):
+        for t_pid in comp_titled_all[cid]:
+            titled_to_comp[t_pid] = cid
+
+    if not (comp_cannot_adj or inherited_req_seeds or comp_titled or comp_nulls):
         return None
 
     comp_of: Dict[str, int] = {}
-    for pid in ml_parent:
-        cid = root_to_cid[_find(pid)]
-        if cid in comp_cannot_adj:
-            comp_of[pid] = cid
-    for pid, cid in singleton_cids.items():
-        if cid in comp_cannot_adj:
-            comp_of[pid] = cid
-    return comp_of, dict(comp_cannot_adj)
+    if comp_cannot_adj:
+        for pid in ml_parent:
+            cid = root_to_cid[_find(pid)]
+            if cid in comp_cannot_adj:
+                comp_of[pid] = cid
+        for pid, cid in singleton_cids.items():
+            if cid in comp_cannot_adj:
+                comp_of[pid] = cid
+
+    return _MustLinkContext(
+        comp_of=comp_of,
+        comp_cannot_adj=dict(comp_cannot_adj),
+        inherited_req_seeds=inherited_req_seeds,
+        titled_to_comp=titled_to_comp,
+        comp_titled=comp_titled,
+        comp_nulls=comp_nulls,
+    )
 
 
 def _join_clusters_by_ids(
@@ -864,7 +892,7 @@ def _join_clusters_by_ids(
     dont_merge_cluster_seeds: bool = True,
     ignore_cluster_seeds: bool = False,
     partial_supervision: Optional[Dict[Tuple[str, str], Union[int, float]]] = None,
-    cannot_link_components: Optional[Tuple[Dict[str, int], Dict[int, Set[int]]]] = None,
+    must_link_ctx: Optional[_MustLinkContext] = None,
 ) -> List[int]:
     """Joins clusters whose papers share an identifier.
 
@@ -917,18 +945,25 @@ def _join_clusters_by_ids(
     for paper_id in partners:
         seeded[label_of[paper_id]].append(paper_id)
     # get_constraint keeps papers of different "require" seeds apart; the join must too.
-    # Each group tracks the require seeds its papers carry.
+    # Each group tracks the require seeds its papers carry (including seeds inherited via
+    # zero-distance partial supervision to a require-seeded partner).
     require_seeds: Dict[int, Set[int]] = defaultdict(set)
     if dont_merge_cluster_seeds:
+        inherited_seeds = must_link_ctx.inherited_req_seeds if must_link_ctx is not None else {}
         for paper_id, label in label_of.items():
-            if paper_id in dataset.cluster_seeds_require:
-                require_seeds[label].add(dataset.cluster_seeds_require[paper_id])
-    # Component-level transitive cannot-links (compact O(|seeds|) representation).
+            seed = dataset.cluster_seeds_require.get(paper_id)
+            if seed is not None:
+                require_seeds[label].add(seed)
+            inh = inherited_seeds.get(paper_id)
+            if inh is not None:
+                require_seeds[label].add(inh)
+    # Component-level transitive cannot-links (compact O(|direct_cannot|) representation).
     comp_of: Dict[str, int] = {}
     comp_cannot_adj: Dict[int, Set[int]] = {}
     ml_comps: Dict[int, Set[int]] = defaultdict(set)
-    if cannot_link_components is not None:
-        comp_of, comp_cannot_adj = cannot_link_components
+    if must_link_ctx is not None and must_link_ctx.comp_cannot_adj:
+        comp_of = must_link_ctx.comp_of
+        comp_cannot_adj = must_link_ctx.comp_cannot_adj
         for paper_id, label in label_of.items():
             cid = comp_of.get(paper_id)
             if cid is not None:
@@ -943,14 +978,7 @@ def _join_clusters_by_ids(
         else any(dataset.papers[pid].pdf_hash for pid, lbl in label_of.items() if lbl >= first_null_label)
     )
     group_indices: Dict[int, _GroupConflictIndex] = {}
-    if need_conflict_indices:
-        for paper_id, label in label_of.items():
-            idx = group_indices.get(label)
-            if idx is None:
-                idx = _GroupConflictIndex()
-                group_indices[label] = idx
-            idx.add(paper_id, dataset)
-    constrained = bool(partners) or bool(require_seeds) or bool(comp_cannot_adj) or bool(group_indices)
+    constrained = bool(partners) or bool(require_seeds) or bool(comp_cannot_adj) or need_conflict_indices
 
     def find(label: int) -> int:
         while parent[label] != label:
@@ -992,7 +1020,7 @@ def _join_clusters_by_ids(
                 return False
             idx_a, idx_b = group_indices[root_a], group_indices[root_b]
             if idx_a.conflicts_with_group(idx_b, dataset, ignore_cluster_seeds=ignore_cluster_seeds):
-                if idx_a.size > 1 and idx_b.size > 1:
+                if len(pdf_entries) > 1 and idx_a.size > 1 and idx_b.size > 1:
                     rejected_pdf_pairs.add(pair_key)
                 blocked_pdfs.add(pdf)
                 return False
@@ -1033,6 +1061,35 @@ def _join_clusters_by_ids(
         for (pid_a, pid_b), dist_val in partial_supervision.items():
             if dist_val == 0 and pid_a in label_of and pid_b in label_of and pid_a != pid_b:
                 union(label_of[pid_a], label_of[pid_b], may_join_titled=True, pdf=None)
+    if join_titled and must_link_ctx is not None and must_link_ctx.comp_titled:
+        for t_pids in must_link_ctx.comp_titled.values():
+            present = [label_of[pid] for pid in t_pids if pid in label_of]
+            if len(present) > 1:
+                first_lbl = present[0]
+                for other_lbl in present[1:]:
+                    union(first_lbl, other_lbl, may_join_titled=True, pdf=None)
+
+    # Populate conflict indices on post-must-link roots (including null-title companions of
+    # mixed must-link components during the titled pass, once per component per root).
+    if need_conflict_indices:
+        for paper_id, label in label_of.items():
+            root = find(label)
+            idx = group_indices.get(root)
+            if idx is None:
+                idx = _GroupConflictIndex()
+                group_indices[root] = idx
+            idx.add(paper_id, dataset)
+        if join_titled and must_link_ctx is not None and must_link_ctx.comp_nulls:
+            added_null_comps: Dict[int, Set[int]] = defaultdict(set)
+            for paper_id, label in label_of.items():
+                cid = must_link_ctx.titled_to_comp.get(paper_id)
+                if cid is not None and cid in must_link_ctx.comp_nulls:
+                    root = find(label)
+                    if cid not in added_null_comps[root]:
+                        added_null_comps[root].add(cid)
+                        idx = group_indices[root]
+                        for npid in must_link_ctx.comp_nulls[cid]:
+                            idx.add(npid, dataset)
 
     # Resolve direct work identifiers (doi/pmid/arxiv_id) first so a noisy PDF bridge cannot
     # preempt or tangle work-ID groups.
@@ -1490,6 +1547,10 @@ def _join_clusters_by_ids(
             elif (
                 pid not in partners
                 and pid not in comp_of
+                and (
+                    must_link_ctx is None
+                    or (pid not in must_link_ctx.titled_to_comp and pid not in must_link_ctx.inherited_req_seeds)
+                )
                 and pid not in dataset.cluster_seeds_require
                 and pid not in supervised_pids
                 and paper.allow_merge_distinct_ids is not False
@@ -1948,6 +2009,201 @@ def _cluster_conflict_pairs(
     return [(int(i_sub[k]), int(j_sub[k])) for k in indices]
 
 
+def _augmented_cluster_conflict_mask(
+    member_pids: List[str],
+    must_link_ctx: _MustLinkContext,
+    dataset: PDData,
+    partial_supervision: Dict[Tuple[str, str], Union[int, float]],
+    ignore_cluster_seeds: bool = False,
+) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]]:
+    """Evaluate conflicts for a titled cluster including null-title companions of mixed must-link components.
+
+    Evaluates Titled x Titled, Extra-Null x Titled, and Extra-Null x Extra-Null pairs in bounded
+    chunks (<=250k pairs per chunk), projecting inter-component conflicts onto the m x m titled mask.
+    """
+    m = len(member_pids)
+    cids_with_nulls: Dict[int, List[int]] = defaultdict(list)
+    cids_all: Dict[int, List[int]] = defaultdict(list)
+    for local_idx, pid in enumerate(member_pids):
+        cid = must_link_ctx.titled_to_comp.get(pid)
+        if cid is not None:
+            cids_all[cid].append(local_idx)
+            if cid in must_link_ctx.comp_nulls:
+                cids_with_nulls[cid].append(local_idx)
+
+    if not cids_with_nulls:
+        masked = _cluster_conflict_mask(member_pids, dataset, partial_supervision, ignore_cluster_seeds)
+        if masked is None:
+            return None
+        i_sub, j_sub, conflict_mask = masked
+        for local_idxs in cids_all.values():
+            if len(local_idxs) > 1:
+                arr = np.asarray(local_idxs, dtype=np.int64)
+                bi, bj = np.triu_indices(len(arr), k=1)
+                conflict_mask[condensed_offsets(arr[bi], arr[bj], m)] = False
+        if not conflict_mask.any():
+            return None
+        return i_sub, j_sub, conflict_mask
+
+    cid_to_gid: Dict[int, int] = {}
+    gid_to_titled: List[List[int]] = []
+    owner_gid_list: List[int] = [0] * m
+    for local_idx, pid in enumerate(member_pids):
+        cid = must_link_ctx.titled_to_comp.get(pid)
+        if cid is not None:
+            gid = cid_to_gid.get(cid)
+            if gid is None:
+                gid = len(gid_to_titled)
+                cid_to_gid[cid] = gid
+                gid_to_titled.append([])
+            gid_to_titled[gid].append(local_idx)
+            owner_gid_list[local_idx] = gid
+        else:
+            gid = len(gid_to_titled)
+            gid_to_titled.append([local_idx])
+            owner_gid_list[local_idx] = gid
+
+    extra_null_pids: List[str] = []
+    for cid in cids_with_nulls:
+        gid = cid_to_gid[cid]
+        for npid in must_link_ctx.comp_nulls[cid]:
+            extra_null_pids.append(npid)
+            owner_gid_list.append(gid)
+
+    aug_pids = member_pids + extra_null_pids
+    total_m = len(aug_pids)
+    prep = _PreparedConflictArrays.build(aug_pids, dataset, ignore_cluster_seeds=ignore_cluster_seeds)
+    if prep is None:
+        return None
+
+    owner_gid = np.asarray(owner_gid_list, dtype=np.int32)
+    gid_first_titled = np.asarray([ts[0] for ts in gid_to_titled], dtype=np.int64)
+    multi_titled_gids = {gid for gid, ts in enumerate(gid_to_titled) if len(ts) > 1}
+
+    i_sub, j_sub = np.triu_indices(m, k=1)
+    uri_evidence: Optional[np.ndarray] = None
+    uri_buckets: Dict[str, List[int]] = defaultdict(list)
+    for idx in range(m):
+        uris = prep.member_papers[idx].source_uris
+        if uris:
+            for uri in set(uris):
+                uri_buckets[uri].append(idx)
+    if any(len(bucket) > 1 for bucket in uri_buckets.values()):
+        uri_evidence = np.zeros(len(i_sub), dtype=bool)
+        for bucket in uri_buckets.values():
+            if len(bucket) > 1:
+                arr = np.array(bucket, dtype=np.int64)
+                bi, bj = np.triu_indices(len(arr), k=1)
+                uri_evidence[condensed_offsets(arr[bi], arr[bj], m)] = True
+
+    conflict_mask = prep.eval_pairs(i_sub, j_sub, uri_evidence)
+
+    uri_sets: Optional[List[Set[str]]] = None
+    if any(p.source_uris for p in prep.member_papers):
+        uri_sets = [set(p.source_uris) if p.source_uris else set() for p in prep.member_papers]
+
+    def _uri_ev_for(i_arr: np.ndarray, j_arr: np.ndarray) -> Optional[np.ndarray]:
+        if uri_sets is None:
+            return None
+        return np.fromiter(
+            (
+                bool(uri_sets[int(a)] and not uri_sets[int(a)].isdisjoint(uri_sets[int(b)]))
+                for a, b in zip(i_arr, j_arr)
+            ),
+            dtype=bool,
+            count=len(i_arr),
+        )
+
+    def _project_hits(i_hits: np.ndarray, j_hits: np.ndarray) -> None:
+        ga = owner_gid[i_hits]
+        gb = owner_gid[j_hits]
+        diff = ga != gb
+        if not diff.any():
+            return
+        i_hits, j_hits, ga, gb = i_hits[diff], j_hits[diff], ga[diff], gb[diff]
+        if partial_supervision:
+            keep = np.fromiter(
+                (
+                    (aug_pids[int(a)], aug_pids[int(b)]) not in partial_supervision
+                    and (aug_pids[int(b)], aug_pids[int(a)]) not in partial_supervision
+                    for a, b in zip(i_hits, j_hits)
+                ),
+                dtype=bool,
+                count=len(i_hits),
+            )
+            if not keep.any():
+                return
+            ga, gb = ga[keep], gb[keep]
+        if not multi_titled_gids:
+            ia = gid_first_titled[ga]
+            ib = gid_first_titled[gb]
+            conflict_mask[condensed_offsets(np.minimum(ia, ib), np.maximum(ia, ib), m)] = True
+            return
+        seen_pairs: Set[Tuple[int, int]] = set()
+        for g1, g2 in zip(ga.tolist(), gb.tolist()):
+            pair = (g1, g2) if g1 < g2 else (g2, g1)
+            if pair in seen_pairs:
+                continue
+            seen_pairs.add(pair)
+            arr1 = np.asarray(gid_to_titled[pair[0]], dtype=np.int64)
+            arr2 = np.asarray(gid_to_titled[pair[1]], dtype=np.int64)
+            ia = np.repeat(arr1, len(arr2))
+            ib = np.tile(arr2, len(arr1))
+            conflict_mask[condensed_offsets(np.minimum(ia, ib), np.maximum(ia, ib), m)] = True
+
+    max_chunk = 250_000
+    chunk_i = max(1, max_chunk // max(1, m))
+    for i0 in range(m, total_m, chunk_i):
+        i1 = min(total_m, i0 + chunk_i)
+        i_c = np.repeat(np.arange(i0, i1, dtype=np.int32), m)
+        j_c = np.tile(np.arange(m, dtype=np.int32), i1 - i0)
+        cm = prep.eval_pairs(i_c, j_c, _uri_ev_for(i_c, j_c))
+        if cm.any():
+            _project_hits(i_c[cm], j_c[cm])
+
+    if len(cids_with_nulls) >= 2:
+        u = total_m - m
+        chunk_ni = max(1, max_chunk // max(1, u))
+        for i0 in range(m, total_m, chunk_ni):
+            i1 = min(total_m, i0 + chunk_ni)
+            ni = i1 - i0
+            chunk_nj = max(1, max_chunk // max(1, ni))
+            for j0 in range(i0, total_m, chunk_nj):
+                j1 = min(total_m, j0 + chunk_nj)
+                i_c = np.repeat(np.arange(i0, i1, dtype=np.int32), j1 - j0)
+                j_c = np.tile(np.arange(j0, j1, dtype=np.int32), ni)
+                upper = j_c > i_c
+                if not upper.any():
+                    continue
+                i_c, j_c = i_c[upper], j_c[upper]
+                cm = prep.eval_pairs(i_c, j_c, _uri_ev_for(i_c, j_c))
+                if cm.any():
+                    _project_hits(i_c[cm], j_c[cm])
+
+    if not conflict_mask.any():
+        return None
+
+    # Never mark titled pairs in the same must-link component or sharing a require seed or direct supervision.
+    if multi_titled_gids:
+        conflict_mask &= owner_gid[i_sub] != owner_gid[j_sub]
+    if not ignore_cluster_seeds and dataset.cluster_seeds_require:
+        req_ids = np.array([dataset.cluster_seeds_require.get(pid, -1) for pid in member_pids], dtype=np.int64)
+        conflict_mask &= ~((req_ids[i_sub] >= 0) & (req_ids[i_sub] == req_ids[j_sub]))
+    if partial_supervision:
+        pid_to_local = {pid: idx for idx, pid in enumerate(member_pids)}
+        for pid_a, pid_b in partial_supervision:
+            ia = pid_to_local.get(pid_a)
+            ib = pid_to_local.get(pid_b)
+            if ia is not None and ib is not None and ia != ib:
+                if ia > ib:
+                    ia, ib = ib, ia
+                conflict_mask[ia * m - ia * (ia + 1) // 2 + (ib - ia - 1)] = False
+
+    if not conflict_mask.any():
+        return None
+    return i_sub, j_sub, conflict_mask
+
+
 def _refine_conflicting_clusters(
     titled_paper_ids: List[str],
     labels: List[int],
@@ -1956,6 +2212,7 @@ def _refine_conflicting_clusters(
     make_cluster_model: Any,
     partial_supervision: Dict[Tuple[str, str], Union[int, float]],
     ignore_cluster_seeds: bool = False,
+    must_link_ctx: Optional[_MustLinkContext] = None,
 ) -> List[int]:
     """Split only clusters that contain a high-confidence conflict, without merging across clusters.
 
@@ -1980,7 +2237,12 @@ def _refine_conflicting_clusters(
         if m < 2:
             continue
         member_pids = [titled_paper_ids[i] for i in positions]
-        masked = _cluster_conflict_mask(member_pids, dataset, partial_supervision, ignore_cluster_seeds)
+        if must_link_ctx is not None and must_link_ctx.titled_to_comp:
+            masked = _augmented_cluster_conflict_mask(
+                member_pids, must_link_ctx, dataset, partial_supervision, ignore_cluster_seeds
+            )
+        else:
+            masked = _cluster_conflict_mask(member_pids, dataset, partial_supervision, ignore_cluster_seeds)
         if masked is None:
             continue
         i_sub, j_sub, conflict_mask = masked
@@ -2078,6 +2340,22 @@ def _refine_conflicting_clusters(
                         if ra != rb:
                             id_parent[rb] = ra
                             merged_any_work_id = True
+        if must_link_ctx is not None and must_link_ctx.comp_titled:
+            by_ml_cid: Dict[int, List[int]] = defaultdict(list)
+            for local_idx, pid in enumerate(member_pids):
+                cid = must_link_ctx.titled_to_comp.get(pid)
+                if cid is not None and cid in must_link_ctx.comp_titled:
+                    by_ml_cid[cid].append(local_idx)
+            for local_idxs in by_ml_cid.values():
+                if len(local_idxs) > 1:
+                    first_i = local_idxs[0]
+                    for other_i in local_idxs[1:]:
+                        if not _is_disallowed(first_i, other_i):
+                            must_link_pairs.append((first_i, other_i))
+                            ra, rb = _id_find(first_i), _id_find(other_i)
+                            if ra != rb:
+                                id_parent[rb] = ra
+                                merged_any_work_id = True
 
         propagated_mask = conflict_mask
         if merged_any_work_id:
@@ -2791,7 +3069,7 @@ class Clusterer:
             effective_ignore_seeds = (
                 incremental_dont_use_cluster_seeds or not self.use_default_constraints_as_supervision
             )
-            cannot_link_components = _propagated_cannot_links(
+            must_link_ctx = _build_must_link_context(
                 titled_paper_ids,
                 null_title_paper_ids,
                 dataset,
@@ -2821,33 +3099,58 @@ class Clusterer:
                     )
                 cluster_model = self.set_params(cluster_model_params, clone_flag=True)
                 distances = dists[block_key]
-                if cannot_link_components is not None:
-                    comp_of, comp_cannot_adj = cannot_link_components
-                    titled_by_comp: Dict[int, List[int]] = defaultdict(list)
-                    for idx, pid in enumerate(titled_paper_ids):
-                        cid = comp_of.get(pid)
-                        if cid is not None:
-                            titled_by_comp[cid].append(idx)
-                    if titled_by_comp:
-                        copied_dists = False
-                        large_val = np.asarray(LARGE_DISTANCE, dtype=distances.dtype)
-                        for ca, cbs in comp_cannot_adj.items():
-                            idxs_a = titled_by_comp.get(ca)
-                            if not idxs_a:
-                                continue
-                            arr_a = np.asarray(idxs_a, dtype=np.int64)
-                            for cb in cbs:
-                                if cb <= ca:
+                if must_link_ctx is not None:
+                    copied_dists = False
+                    large_val = np.asarray(LARGE_DISTANCE, dtype=distances.dtype)
+                    if must_link_ctx.comp_cannot_adj:
+                        titled_by_comp: Dict[int, List[int]] = defaultdict(list)
+                        for idx, pid in enumerate(titled_paper_ids):
+                            cid = must_link_ctx.comp_of.get(pid)
+                            if cid is not None:
+                                titled_by_comp[cid].append(idx)
+                        if titled_by_comp:
+                            for ca, cbs in must_link_ctx.comp_cannot_adj.items():
+                                idxs_a = titled_by_comp.get(ca)
+                                if not idxs_a:
                                     continue
-                                idxs_b = titled_by_comp.get(cb)
-                                if not idxs_b:
+                                arr_a = np.asarray(idxs_a, dtype=np.int64)
+                                for cb in cbs:
+                                    if cb <= ca:
+                                        continue
+                                    idxs_b = titled_by_comp.get(cb)
+                                    if not idxs_b:
+                                        continue
+                                    if not copied_dists:
+                                        distances = distances.copy()
+                                        copied_dists = True
+                                    arr_b = np.asarray(idxs_b, dtype=np.int64)
+                                    ia = np.repeat(arr_a, len(arr_b))
+                                    ib = np.tile(arr_b, len(arr_a))
+                                    distances[condensed_offsets(np.minimum(ia, ib), np.maximum(ia, ib), n)] = large_val
+                    if self.dont_merge_cluster_seeds and must_link_ctx.inherited_req_seeds:
+                        eff_seed = np.full(n, -1, dtype=np.int64)
+                        inherited_by_seed: Dict[int, List[int]] = defaultdict(list)
+                        for idx, pid in enumerate(titled_paper_ids):
+                            inh = must_link_ctx.inherited_req_seeds.get(pid)
+                            if inh is not None:
+                                eff_seed[idx] = inh
+                                inherited_by_seed[inh].append(idx)
+                            else:
+                                direct = dataset.cluster_seeds_require.get(pid)
+                                if direct is not None:
+                                    eff_seed[idx] = direct
+                        if inherited_by_seed:
+                            seeded_mask = eff_seed >= 0
+                            for seed, idxs_a in inherited_by_seed.items():
+                                other_idxs = np.flatnonzero(seeded_mask & (eff_seed != seed))
+                                if len(other_idxs) == 0:
                                     continue
                                 if not copied_dists:
                                     distances = distances.copy()
                                     copied_dists = True
-                                arr_b = np.asarray(idxs_b, dtype=np.int64)
-                                ia = np.repeat(arr_a, len(arr_b))
-                                ib = np.tile(arr_b, len(arr_a))
+                                arr_a = np.asarray(idxs_a, dtype=np.int64)
+                                ia = np.repeat(arr_a, len(other_idxs))
+                                ib = np.tile(other_idxs.astype(np.int64), len(arr_a))
                                 distances[condensed_offsets(np.minimum(ia, ib), np.maximum(ia, ib), n)] = large_val
                 if (
                     type(cluster_model) is FastCluster
@@ -2873,6 +3176,7 @@ class Clusterer:
                         lambda: self.set_params(cluster_model_params, clone_flag=True),
                         partial_supervision,
                         ignore_cluster_seeds=incremental_dont_use_cluster_seeds,
+                        must_link_ctx=must_link_ctx,
                     )
             else:
                 labels = [0] * len(titled_paper_ids)
@@ -2887,7 +3191,7 @@ class Clusterer:
                     dont_merge_cluster_seeds=self.dont_merge_cluster_seeds,
                     ignore_cluster_seeds=incremental_dont_use_cluster_seeds,
                     partial_supervision=partial_supervision,
-                    cannot_link_components=cannot_link_components,
+                    must_link_ctx=must_link_ctx,
                 )
                 if joined_titled != labels:
                     refined_titled = _refine_conflicting_clusters(
@@ -2898,6 +3202,7 @@ class Clusterer:
                         lambda: self.set_params(cluster_model_params, clone_flag=True),
                         partial_supervision,
                         ignore_cluster_seeds=incremental_dont_use_cluster_seeds,
+                        must_link_ctx=must_link_ctx,
                     )
                     if refined_titled != joined_titled:
                         labels = _join_clusters_by_ids(
@@ -2909,7 +3214,7 @@ class Clusterer:
                             dont_merge_cluster_seeds=self.dont_merge_cluster_seeds,
                             ignore_cluster_seeds=incremental_dont_use_cluster_seeds,
                             partial_supervision=partial_supervision,
-                            cannot_link_components=cannot_link_components,
+                            must_link_ctx=must_link_ctx,
                         )
                     else:
                         labels = joined_titled
@@ -2932,7 +3237,7 @@ class Clusterer:
                     dont_merge_cluster_seeds=self.dont_merge_cluster_seeds,
                     ignore_cluster_seeds=effective_ignore_seeds,
                     partial_supervision=partial_supervision,
-                    cannot_link_components=cannot_link_components,
+                    must_link_ctx=must_link_ctx,
                 )
 
             block_clusters: Dict[int, List[str]] = defaultdict(list)
