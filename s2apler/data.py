@@ -322,136 +322,6 @@ def _same_long_abstract(p1: "Paper", p2: "Paper") -> bool:
     return len(wa & wb) / len(wa | wb) >= 0.85
 
 
-class _AbstractIndex:
-    """Linear-memory CSR word-set index for exact Jaccard >= 0.85 long-abstract matching.
-
-    Evaluates arbitrary pair arrays in bounded CSR row-strips (<= 65,536 entries / ~256 KB per
-    strip) so streaming PDF joins never materialize an O(N^2) dense match matrix or full sparse
-    doc_term @ doc_term.T product.
-    """
-
-    __slots__ = ("uid_of", "doc_term", "lengths")
-
-    def __init__(self, uid_of: np.ndarray, doc_term: Any, lengths: np.ndarray) -> None:
-        self.uid_of = uid_of
-        self.doc_term = doc_term
-        self.lengths = lengths
-
-    @classmethod
-    def build(cls, papers: List["Paper"]) -> Optional["_AbstractIndex"]:
-        from scipy.sparse import csr_matrix
-
-        uid_of = np.full(len(papers), -1, dtype=np.int32)
-        word_set_to_uid: Dict[frozenset[str], int] = {}
-        unique_word_sets: List[frozenset[str]] = []
-        distinct_prefixes: Set[str] = set()
-        eligible_count = 0
-
-        for idx, paper in enumerate(papers):
-            text = paper.abstract_ngram_text
-            if not text or len(text) < 200:
-                continue
-            words = frozenset(text.split())
-            if len(words) < 25:
-                continue
-            distinct_prefixes.add(text[:200])
-            eligible_count += 1
-            uid = word_set_to_uid.get(words)
-            if uid is None:
-                uid = len(unique_word_sets)
-                word_set_to_uid[words] = uid
-                unique_word_sets.append(words)
-            uid_of[idx] = uid
-
-        if eligible_count < 2 or len(distinct_prefixes) <= 1:
-            return None
-
-        num_sets = len(unique_word_sets)
-        token_to_col: Dict[str, int] = {}
-        indptr = np.empty(num_sets + 1, dtype=np.int32)
-        indptr[0] = 0
-        total_nnz = sum(len(words) for words in unique_word_sets)
-        indices = np.empty(total_nnz, dtype=np.int32)
-        lengths = np.empty(num_sets, dtype=np.int32)
-        pos = 0
-        for uid, words in enumerate(unique_word_sets):
-            lengths[uid] = len(words)
-            for token in words:
-                col = token_to_col.get(token)
-                if col is None:
-                    col = len(token_to_col)
-                    token_to_col[token] = col
-                indices[pos] = col
-                pos += 1
-            indptr[uid + 1] = pos
-
-        data = np.ones(total_nnz, dtype=np.int32)
-        doc_term = csr_matrix((data, indices, indptr), shape=(num_sets, len(token_to_col)))
-        return cls(uid_of, doc_term, lengths)
-
-    def mark_matches(self, i_sub: np.ndarray, j_sub: np.ndarray, evidence: np.ndarray) -> None:
-        """Set evidence[k] = True in-place wherever (i_sub[k], j_sub[k]) have Jaccard >= 0.85."""
-        ua = self.uid_of[i_sub]
-        ub = self.uid_of[j_sub]
-        rem_mask = (~evidence) & (ua >= 0) & (ub >= 0)
-        if not rem_mask.any():
-            return
-        rem_idx = np.flatnonzero(rem_mask)
-        ua_r = ua[rem_idx]
-        ub_r = ub[rem_idx]
-        same_uid = ua_r == ub_r
-        if same_uid.any():
-            evidence[rem_idx[same_uid]] = True
-            keep = ~same_uid
-            if not keep.any():
-                return
-            rem_idx = rem_idx[keep]
-            ua_r = ua_r[keep]
-            ub_r = ub_r[keep]
-
-        # Exact integer length-ratio screen: Jaccard(A, B) <= min(|A|, |B|) / max(|A|, |B|).
-        la = self.lengths[ua_r]
-        lb = self.lengths[ub_r]
-        len_ok = 100 * np.minimum(la, lb) >= 85 * np.maximum(la, lb)
-        if not len_ok.any():
-            return
-        rem_idx = rem_idx[len_ok]
-        ua_r = ua_r[len_ok]
-        ub_r = ub_r[len_ok]
-
-        u_left, inv_left = np.unique(ua_r, return_inverse=True)
-        u_right, inv_right = np.unique(ub_r, return_inverse=True)
-        if len(u_left) > len(u_right):
-            u_left, u_right = u_right, u_left
-            inv_left, inv_right = inv_right, inv_left
-
-        order = np.argsort(inv_left, kind="mergesort")
-        inv_left_s = inv_left[order]
-        inv_right_s = inv_right[order]
-        rem_idx_s = rem_idx[order]
-        la_s = self.lengths[u_left[inv_left_s]]
-        lb_s = self.lengths[u_right[inv_right_s]]
-
-        n_left = len(u_left)
-        n_right = len(u_right)
-        right_mat_t = self.doc_term[u_right].T
-        strip = max(1, 65_536 // max(1, n_right))
-        boundaries = np.searchsorted(inv_left_s, np.arange(0, n_left + 1, dtype=np.int64))
-
-        for s0 in range(0, n_left, strip):
-            s1 = min(n_left, s0 + strip)
-            p0 = int(boundaries[s0])
-            p1 = int(boundaries[s1])
-            if p0 == p1:
-                continue
-            inter_mat = (self.doc_term[u_left[s0:s1]] @ right_mat_t).toarray()
-            inter = inter_mat[inv_left_s[p0:p1] - s0, inv_right_s[p0:p1]]
-            denom = la_s[p0:p1] + lb_s[p0:p1] - inter
-            ok = (inter.astype(np.float64) / denom) >= 0.85
-            if ok.any():
-                evidence[rem_idx_s[p0:p1][ok]] = True
-
-
 def _shares_work_evidence(p1: "Paper", p2: "Paper") -> bool:
     """True when strong positive identity evidence connects two records of the same work."""
     if p1.doi and p2.doi and p1.doi == p2.doi:
@@ -624,7 +494,6 @@ def _running_headers(papers: Dict[str, "Paper"], containers: Set[str]) -> Set[st
         if paper.source in PDF_SOURCES:
             extracts[paper.block, paper.title].append(pid)
     headers: Set[str] = set()
-    hash_index: Dict[Tuple[Any, str], Tuple[List[str], int, Set[str], Dict[str, int], Dict[str, Set[int]]]] = {}
     for (block, title), ids in extracts.items():
         if len(ids) < 2:
             continue
@@ -635,84 +504,12 @@ def _running_headers(papers: Dict[str, "Paper"], containers: Set[str]) -> Set[st
         conflict_hashes: Set[str] = set()
         conflict_titles: Set[str] = set()
         for pdf_hash in unique_hashes:
-            key = (block, pdf_hash)
-            titles = by_hash[key]
-            if not tokens:
-                it = iter(titles)
-                first = next(it, None)
-                if first is not None:
+            for other in by_hash[block, pdf_hash]:
+                if tokens.isdisjoint(other.split()):
                     conflict_hashes.add(pdf_hash)
-                    conflict_titles.add(first)
-                    if len(conflict_titles) < 2:
-                        second = next(it, None)
-                        if second is not None:
-                            conflict_titles.add(second)
-            elif len(titles) <= 16:
-                for other in titles:
-                    if tokens.isdisjoint(other.split()):
-                        conflict_hashes.add(pdf_hash)
-                        conflict_titles.add(other)
-                        if len(conflict_titles) >= 2:
-                            break
-            else:
-                idx_entry = hash_index.get(key)
-                if idx_entry is None:
-                    titles_list = list(titles)
-                    m = len(titles_list)
-                    postings: Dict[str, List[int]] = defaultdict(list)
-                    for idx, other in enumerate(titles_list):
-                        for tok in set(other.split()):
-                            postings[tok].append(idx)
-                    all_mask = (1 << m) - 1
-                    heavy_thresh = max(32, m // 64)
-                    n_bytes = (m + 7) // 8
-                    all_tokens: Set[str] = set()
-                    heavy_masks: Dict[str, int] = {}
-                    light_postings: Dict[str, Set[int]] = {}
-                    for tok, idxs in postings.items():
-                        if len(idxs) == m:
-                            all_tokens.add(tok)
-                        elif len(idxs) >= heavy_thresh:
-                            buf = bytearray(n_bytes)
-                            for idx in idxs:
-                                buf[idx >> 3] |= 1 << (idx & 7)
-                            heavy_masks[tok] = int.from_bytes(buf, "little")
-                        else:
-                            light_postings[tok] = set(idxs)
-                    idx_entry = (titles_list, all_mask, all_tokens, heavy_masks, light_postings)
-                    hash_index[key] = idx_entry
-                titles_list, all_mask, all_tokens, heavy_masks, light_postings = idx_entry
-                if not tokens.isdisjoint(all_tokens):
-                    continue
-                covered = 0
-                for tok in tokens:
-                    if (hm := heavy_masks.get(tok)) is not None:
-                        covered |= hm
-                        if covered == all_mask:
-                            break
-                if covered == all_mask:
-                    continue
-                rem = all_mask & ~covered
-                light_sets = [lp for tok in tokens if (lp := light_postings.get(tok)) is not None]
-                if not light_sets:
-                    lsb = rem & -rem
-                    conflict_hashes.add(pdf_hash)
-                    conflict_titles.add(titles_list[lsb.bit_length() - 1])
-                    if len(conflict_titles) < 2:
-                        rem ^= lsb
-                        if rem:
-                            conflict_titles.add(titles_list[(rem & -rem).bit_length() - 1])
-                else:
-                    excluded = light_sets[0] if len(light_sets) == 1 else set().union(*light_sets)
-                    while rem:
-                        lsb = rem & -rem
-                        idx = lsb.bit_length() - 1
-                        rem ^= lsb
-                        if idx not in excluded:
-                            conflict_hashes.add(pdf_hash)
-                            conflict_titles.add(titles_list[idx])
-                            if len(conflict_titles) >= 2:
-                                break
+                    conflict_titles.add(other)
+                    if len(conflict_titles) >= 2:
+                        break
             if len(conflict_hashes) >= 2 and len(conflict_titles) >= 2:
                 headers.update(ids)
                 break
