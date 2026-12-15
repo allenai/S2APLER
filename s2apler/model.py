@@ -294,72 +294,173 @@ class _BoilerplateBucket:
 class _IdCorroborationMeta:
     """O(1) corroboration summary for distinct DOI or PMID groups."""
 
-    __slots__ = ("surnames", "min_year", "max_year", "short_count", "short_missing_surname")
+    __slots__ = (
+        "surnames",
+        "short_surnames",
+        "surname_min_year",
+        "surname_max_year",
+        "short_min_year",
+        "short_max_year",
+        "short_nosur_min_year",
+        "short_nosur_max_year",
+    )
 
     def __init__(self) -> None:
         self.surnames: Set[str] = set()
-        self.min_year: int = 0
-        self.max_year: int = 0
-        self.short_count: int = 0
-        self.short_missing_surname: bool = False
+        self.short_surnames: Set[str] = set()
+        self.surname_min_year: int = 0
+        self.surname_max_year: int = 0
+        self.short_min_year: int = 0
+        self.short_max_year: int = 0
+        self.short_nosur_min_year: int = 0
+        self.short_nosur_max_year: int = 0
+
+    @staticmethod
+    def _update_range(cur_min: int, cur_max: int, year: int) -> Tuple[int, int]:
+        if cur_max == 0:
+            return year, year
+        return (year if year < cur_min else cur_min), (year if year > cur_max else cur_max)
+
+    @staticmethod
+    def _merge_range(min_a: int, max_a: int, min_b: int, max_b: int) -> Tuple[int, int]:
+        if max_b == 0:
+            return min_a, max_a
+        if max_a == 0:
+            return min_b, max_b
+        return (min_b if min_b < min_a else min_a), (max_b if max_b > max_a else max_a)
 
     def add(self, paper: Paper) -> None:
         surname = _surname(paper)
+        year = _year(paper)
+        short_p = _short_title(paper)
         if surname:
             self.surnames.add(surname)
-        year = _year(paper)
-        if year > 0:
-            if self.min_year == 0 or year < self.min_year:
-                self.min_year = year
-            if year > self.max_year:
-                self.max_year = year
-        if _short_title(paper):
-            self.short_count += 1
+            if short_p:
+                self.short_surnames.add(surname)
+            if year > 0:
+                self.surname_min_year, self.surname_max_year = self._update_range(
+                    self.surname_min_year, self.surname_max_year, year
+                )
+        if short_p and year > 0:
+            self.short_min_year, self.short_max_year = self._update_range(
+                self.short_min_year, self.short_max_year, year
+            )
             if not surname:
-                self.short_missing_surname = True
+                self.short_nosur_min_year, self.short_nosur_max_year = self._update_range(
+                    self.short_nosur_min_year, self.short_nosur_max_year, year
+                )
 
     def merge_from(self, other: "_IdCorroborationMeta") -> None:
         self.surnames |= other.surnames
-        self.short_count += other.short_count
-        self.short_missing_surname = self.short_missing_surname or other.short_missing_surname
-        if other.max_year > 0:
-            if self.min_year == 0 or other.min_year < self.min_year:
-                self.min_year = other.min_year
-            if other.max_year > self.max_year:
-                self.max_year = other.max_year
+        self.short_surnames |= other.short_surnames
+        self.surname_min_year, self.surname_max_year = self._merge_range(
+            self.surname_min_year, self.surname_max_year, other.surname_min_year, other.surname_max_year
+        )
+        self.short_min_year, self.short_max_year = self._merge_range(
+            self.short_min_year, self.short_max_year, other.short_min_year, other.short_max_year
+        )
+        self.short_nosur_min_year, self.short_nosur_max_year = self._merge_range(
+            self.short_nosur_min_year,
+            self.short_nosur_max_year,
+            other.short_nosur_min_year,
+            other.short_nosur_max_year,
+        )
 
     def can_corroborate_self(self) -> bool:
-        year_span = self.max_year - self.min_year if self.max_year > 0 else 0
-        both_short = self.short_count >= 2
-        diff_surname = len(self.surnames) >= 2
-        return (diff_surname and (both_short or year_span >= 3)) or (
-            both_short and year_span >= 5 and self.short_missing_surname
-        )
+        if len(self.short_surnames) >= 2:
+            return True
+        if (
+            len(self.surnames) >= 2
+            and self.surname_max_year > 0
+            and (self.surname_max_year - self.surname_min_year) >= 3
+        ):
+            return True
+        if (
+            self.short_nosur_max_year > 0
+            and self.short_max_year > 0
+            and max(
+                abs(self.short_nosur_max_year - self.short_min_year),
+                abs(self.short_max_year - self.short_nosur_min_year),
+            )
+            >= 5
+        ):
+            return True
+        return False
 
     def can_corroborate_paper(self, paper: Paper) -> bool:
         surname = _surname(paper)
         year = _year(paper)
         short_p = _short_title(paper)
-        diff_surname = bool(surname and self.surnames and (len(self.surnames) > 1 or surname not in self.surnames))
-        both_short = short_p and self.short_count > 0
-        max_gap = max(abs(year - self.min_year), abs(year - self.max_year)) if (year > 0 and self.max_year > 0) else 0
-        missing_for_short = self.short_missing_surname or (short_p and not surname)
-        return (diff_surname and (both_short or max_gap >= 3)) or (both_short and max_gap >= 5 and missing_for_short)
+        if surname:
+            if short_p and self.short_surnames and (len(self.short_surnames) > 1 or surname not in self.short_surnames):
+                return True
+            if (
+                year > 0
+                and self.surname_max_year > 0
+                and self.surnames
+                and (len(self.surnames) > 1 or surname not in self.surnames)
+                and max(abs(year - self.surname_min_year), abs(year - self.surname_max_year)) >= 3
+            ):
+                return True
+        if short_p and year > 0:
+            if not surname:
+                if (
+                    self.short_max_year > 0
+                    and max(abs(year - self.short_min_year), abs(year - self.short_max_year)) >= 5
+                ):
+                    return True
+            elif (
+                self.short_nosur_max_year > 0
+                and max(abs(year - self.short_nosur_min_year), abs(year - self.short_nosur_max_year)) >= 5
+            ):
+                return True
+        return False
 
     def can_corroborate_meta(self, other: "_IdCorroborationMeta") -> bool:
-        diff_surname = bool(
+        if (
+            self.short_surnames
+            and other.short_surnames
+            and (
+                len(self.short_surnames) > 1
+                or len(other.short_surnames) > 1
+                or self.short_surnames != other.short_surnames
+            )
+        ):
+            return True
+        if (
             self.surnames
             and other.surnames
+            and self.surname_max_year > 0
+            and other.surname_max_year > 0
             and (len(self.surnames) > 1 or len(other.surnames) > 1 or self.surnames != other.surnames)
-        )
-        both_short = self.short_count > 0 and other.short_count > 0
-        max_gap = (
-            max(abs(self.max_year - other.min_year), abs(other.max_year - self.min_year))
-            if (self.max_year > 0 and other.max_year > 0)
-            else 0
-        )
-        missing_for_short = self.short_missing_surname or other.short_missing_surname
-        return (diff_surname and (both_short or max_gap >= 3)) or (both_short and max_gap >= 5 and missing_for_short)
+            and max(
+                abs(self.surname_max_year - other.surname_min_year),
+                abs(other.surname_max_year - self.surname_min_year),
+            )
+            >= 3
+        ):
+            return True
+        if (
+            self.short_nosur_max_year > 0
+            and other.short_max_year > 0
+            and max(
+                abs(self.short_nosur_max_year - other.short_min_year),
+                abs(other.short_max_year - self.short_nosur_min_year),
+            )
+            >= 5
+        ):
+            return True
+        if (
+            other.short_nosur_max_year > 0
+            and self.short_max_year > 0
+            and max(
+                abs(other.short_nosur_max_year - self.short_min_year),
+                abs(self.short_max_year - other.short_nosur_min_year),
+            )
+            >= 5
+        ):
+            return True
+        return False
 
 
 def _exact_evidence_keys(paper: Paper) -> FrozenSet[Tuple[str, str]]:

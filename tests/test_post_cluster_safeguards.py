@@ -2963,6 +2963,37 @@ class TestReviewRegressionFixes:
         out_m = clusterer.predict_incremental(["0", "1", "2"], ds_m)
         assert {frozenset(v) for v in out_m.values()} == {frozenset({"0", "1"}), frozenset({"2"})}
 
+        # Astra round-24: one missing-surname seed at midpoint year 2004 with alternating 2000/2008
+        # known-surname records must stay O(N) via short_nosur_min/max_year (~5.3s at n=2,000 before fix),
+        # while a year gap >= 5 from the missing-surname seed (2009) still splits.
+        papers_mid = {"0": _paper(title="Short", authors=[], year=2004, pmid="pm_0")}
+        for i in range(1, n):
+            papers_mid[str(i)] = _paper(
+                title="Short",
+                authors=[("A", "Smith")],
+                year=2000 if (i % 2 == 0) else 2008,
+                pmid=f"pm_{i}",
+            )
+        ds_mid = PDData(
+            papers_mid, name="inc_pmid_nosur_midpoint", mode="inference", cluster_seeds={"0": {"1": "require"}}
+        )
+        t1 = time.perf_counter()
+        out_mid = clusterer.predict_incremental(list(ds_mid.papers), ds_mid)
+        dt_mid = time.perf_counter() - t1
+        assert len(out_mid) == 1 and len(next(iter(out_mid.values()))) == n
+        assert dt_mid < 1.0, f"incremental PMID missing-surname midpoint screening took {dt_mid:.2f}s"
+
+        papers_mid_split = {
+            "0": _paper(title="Short", authors=[], year=2004, pmid="pm_0"),
+            "1": _paper(title="Short", authors=[("A", "Smith")], year=2000, pmid="pm_1"),
+            "2": _paper(title="Short", authors=[("A", "Smith")], year=2009, pmid="pm_2"),
+        }
+        ds_ms = PDData(
+            papers_mid_split, name="inc_pmid_nosur_gap5", mode="inference", cluster_seeds={"0": {"1": "require"}}
+        )
+        out_ms = clusterer.predict_incremental(["0", "1", "2"], ds_ms)
+        assert {frozenset(v) for v in out_ms.values()} == {frozenset({"0", "1"}), frozenset({"2"})}
+
     def test_allow_merge_distinct_ids_true_opts_out_of_static_publisher_constraint(self):
         # Astra round-23 #3: allow_merge_distinct_ids=True must also opt out of the static
         # PUBLISHER_SOURCES disallow constraint in get_constraint and _BlockConstraints.
