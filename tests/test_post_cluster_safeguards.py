@@ -3697,3 +3697,48 @@ class TestReviewRegressionFixes:
         c_split.set_params({"eps": 0.5})
         out_split = c_split.predict_incremental(["0", "1", "2", "3"], ds_split)
         assert {frozenset(v) for v in out_split.values()} == {frozenset({"0", "1", "2"}), frozenset({"3"})}
+
+    def test_exact_bitset_indexes_avoid_boiler_signature_overflow_and_publisher_eviction(self):
+        # Astra round-33 #1 & #2:
+        # 1) boilerplate with >16 distinct PMIDs alongside a pmid-less record carrying {'a'}
+        #    must not overflow a signature cap (~5.9s / 1.28M calls at 1,600 records before fix)
+        # 2) publisher with an older repeated source_id ('shared') returning after >8 distinct sids
+        #    must not lose its source_id exemption (~8.6s / 2.56M calls at 3,200 records before fix)
+        import time
+        from unittest.mock import patch
+
+        for case, n in (("boiler", 1600), ("publisher", 3200)):
+            papers = {}
+            for i in range(n):
+                if case == "boiler":
+                    papers[str(i)] = _paper(
+                        title="Front Matter",
+                        year=2020,
+                        pmid=str(100000 + i) if i > 2 else None,
+                        source_uris=list("ab" if i < 2 else "a" if i == 2 else "b"),
+                    )
+                else:
+                    papers[str(i)] = _paper(
+                        title="Sample Title",
+                        year=2020,
+                        source="Springer",
+                        source_id="shared" if i == 2 or i >= n // 2 else str(i),
+                        source_uris=["a"] if i == 2 else ["b"] if i >= n // 2 else ["a", "b", str(i)],
+                    )
+            ds = PDData(papers, name=f"r33_{case}", mode="inference", cluster_seeds={"0": {"1": "require"}})
+            clusterer = Clusterer(FeaturizationInfo(), None, n_jobs=1)
+            orig = ds.has_post_cluster_conflict
+            calls = 0
+
+            def counting(*args, **kwargs):
+                nonlocal calls
+                calls += 1
+                return orig(*args, **kwargs)
+
+            t0 = time.perf_counter()
+            with patch.object(ds, "has_post_cluster_conflict", side_effect=counting):
+                out = clusterer.predict_incremental(list(ds.papers), ds)
+            dt = time.perf_counter() - t0
+            assert out == {"0": list(ds.papers)}
+            assert calls == 0, f"expected 0 scalar conflict calls for {case}, got {calls}"
+            assert dt < 2.0, f"exact bitset index for {case} took {dt:.2f}s"

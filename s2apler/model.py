@@ -133,30 +133,6 @@ def load_clusterer(path: Union[str, os.PathLike[str]]) -> "Clusterer":
     return clusterer
 
 
-_BOILER_SIG_MAX = 16
-_BoilerSig = Tuple[Optional[str], int, Optional[str], Optional[str], bool]
-
-
-def _boilerplate_sig(paper: Paper) -> _BoilerSig:
-    return (_surname(paper), _year(paper), _doi_suffix(paper), paper.pmid, bool(paper.pdf_hash))
-
-
-def _boilerplate_sigs_conflict(sa: _BoilerSig, sb: _BoilerSig) -> bool:
-    sur_a, yr_a, dsuf_a, pmid_a, pdf_a = sa
-    sur_b, yr_b, dsuf_b, pmid_b, pdf_b = sb
-    if sur_a and sur_b and sur_a != sur_b:
-        return True
-    if yr_a and yr_b and abs(yr_a - yr_b) >= 2:
-        return True
-    if dsuf_a and dsuf_b and dsuf_a != dsuf_b:
-        return True
-    if pmid_a and pmid_b and pmid_a != pmid_b:
-        return True
-    if pdf_a and pdf_b and not (sur_a and sur_a == sur_b):
-        return True
-    return False
-
-
 class _BoilerplateBucket:
     """Summary stats for boilerplate-titled records sharing a non-container PDF key (or None)."""
 
@@ -172,7 +148,6 @@ class _BoilerplateBucket:
         "pmids",
         "pdfs",
         "ev",
-        "sig_ev",
     )
 
     def __init__(self) -> None:
@@ -187,7 +162,6 @@ class _BoilerplateBucket:
         self.pmids: Set[str] = set()
         self.pdfs: Set[str] = set()
         self.ev: Optional["_BucketEvidence"] = None
-        self.sig_ev: Optional[Dict[_BoilerSig, Optional["_BucketEvidence"]]] = {}
 
     def add(
         self,
@@ -202,12 +176,16 @@ class _BoilerplateBucket:
         self.count += 1
         if track_pid:
             self.pids.append(pid)
-        ek = ev_keys if ev_keys is not None else _exact_evidence_keys(paper)
-        aw = abs_words if ev_keys is not None else _long_abstract_words(paper)
         if was_empty:
-            self.ev = _BucketEvidence.from_paper(ek, aw)
+            self.ev = _BucketEvidence.from_paper(
+                ev_keys if ev_keys is not None else _exact_evidence_keys(paper),
+                abs_words if ev_keys is not None else _long_abstract_words(paper),
+            )
         elif self.ev is not None:
-            if not self.ev.add_paper(ek, aw):
+            if not self.ev.add_paper(
+                ev_keys if ev_keys is not None else _exact_evidence_keys(paper),
+                abs_words if ev_keys is not None else _long_abstract_words(paper),
+            ):
                 self.ev = None
         surname = _surname(paper)
         if surname:
@@ -233,42 +211,12 @@ class _BoilerplateBucket:
                 self.pdf_surnames.add(surname)
             else:
                 self.pdf_missing_surname = True
-        if self.sig_ev is not None:
-            sig: _BoilerSig = (surname, yr, dsuf, paper.pmid, bool(paper.pdf_hash))
-            if sig in self.sig_ev:
-                cur_sev = self.sig_ev[sig]
-                if cur_sev is not None and not cur_sev.add_paper(ek, aw):
-                    self.sig_ev[sig] = None
-            elif len(self.sig_ev) < _BOILER_SIG_MAX:
-                self.sig_ev[sig] = _BucketEvidence.from_paper(ek, aw)
-            else:
-                self.sig_ev = None
 
     def merge_from(self, other: "_BoilerplateBucket", *, track_pids: bool = True) -> None:
         if self.count == 0:
             self.ev = other.ev.copy() if other.ev is not None else None
-            self.sig_ev = (
-                {sig: (bev.copy() if bev is not None else None) for sig, bev in other.sig_ev.items()}
-                if other.sig_ev is not None
-                else None
-            )
-        else:
-            if self.ev is not None and not self.ev.merge_from(other.ev):
-                self.ev = None
-            if self.sig_ev is not None:
-                if other.sig_ev is None:
-                    self.sig_ev = None
-                else:
-                    for sig, obev in other.sig_ev.items():
-                        if sig in self.sig_ev:
-                            cbev = self.sig_ev[sig]
-                            if cbev is not None and not cbev.merge_from(obev):
-                                self.sig_ev[sig] = None
-                        elif len(self.sig_ev) < _BOILER_SIG_MAX:
-                            self.sig_ev[sig] = obev.copy() if obev is not None else None
-                        else:
-                            self.sig_ev = None
-                            break
+        elif self.ev is not None and not self.ev.merge_from(other.ev):
+            self.ev = None
         self.count += other.count
         if track_pids:
             self.pids.extend(other.pids)
@@ -287,29 +235,6 @@ class _BoilerplateBucket:
         self.doi_sufs |= other.doi_sufs
         self.pmids |= other.pmids
         self.pdfs |= other.pdfs
-
-    def sigs_exempt_paper(
-        self,
-        paper: Paper,
-        ev_keys: FrozenSet[Tuple[str, str]],
-        abs_words: Optional[FrozenSet[str]],
-    ) -> bool:
-        if self.sig_ev is None:
-            return False
-        psig = _boilerplate_sig(paper)
-        for sig, bev in self.sig_ev.items():
-            if _boilerplate_sigs_conflict(psig, sig) and (bev is None or not bev.exempts_paper(ev_keys, abs_words)):
-                return False
-        return True
-
-    def sigs_exempt_bucket(self, other: "_BoilerplateBucket") -> bool:
-        if self.sig_ev is None or other.sig_ev is None:
-            return False
-        for sa, eva in self.sig_ev.items():
-            for sb, evb in other.sig_ev.items():
-                if _boilerplate_sigs_conflict(sa, sb) and (eva is None or not eva.exempts_bucket(evb)):
-                    return False
-        return True
 
     def can_conflict_with_paper(self, paper: Paper) -> bool:
         surname = _surname(paper)
@@ -662,70 +587,564 @@ class _AbsWordsSummary:
         return denom > 0 and (overlap / denom) >= 0.85
 
 
-class _PubReprintSummary:
-    """Exact O(1) reprint-exemption summary (title, surname, valid year extrema) for one publisher bucket."""
+def _idxs_to_mask(idxs: List[int]) -> int:
+    max_idx = max(idxs)
+    buf = bytearray((max_idx >> 3) + 1)
+    for i in idxs:
+        buf[i >> 3] |= 1 << (i & 7)
+    return int.from_bytes(buf, "little")
 
-    __slots__ = ("title", "surname", "is_short", "min_year", "max_year")
 
-    def __init__(self, title: str, surname: str, is_short: bool, year: int) -> None:
-        self.title = title
-        self.surname = surname
-        self.is_short = is_short
-        self.min_year = year
-        self.max_year = year
+class _BitsetMap:
+    """Two-tier exact bitset map (int / list[int] -> adaptive Python int bitmask) with linear memory."""
+
+    __slots__ = ("small_pos", "multi_mask")
+
+    def __init__(self) -> None:
+        self.small_pos: Dict[Any, Union[int, List[int]]] = {}
+        self.multi_mask: Dict[Any, int] = {}
+
+    def add(self, key: Any, idx: int, total_count: int) -> None:
+        mm = self.multi_mask
+        if key in mm:
+            mm[key] |= 1 << idx
+            return
+        sp = self.small_pos
+        cur = sp.get(key)
+        if cur is None:
+            sp[key] = idx
+        elif isinstance(cur, int):
+            sp[key] = [cur, idx]
+        else:
+            cur.append(idx)
+            if len(cur) >= max(16, total_count >> 5):
+                mm[key] = _idxs_to_mask(cur)
+                del sp[key]
+
+    def get_mask(self, key: Any) -> int:
+        mm = self.multi_mask
+        m = mm.get(key)
+        if m is not None:
+            return m
+        sp = self.small_pos
+        cur = sp.get(key)
+        if cur is None:
+            return 0
+        if isinstance(cur, int):
+            return 1 << cur
+        if len(cur) >= 16 and len(mm) < 4096:
+            m = _idxs_to_mask(cur)
+            mm[key] = m
+            del sp[key]
+            return m
+        out = 0
+        for i in cur:
+            out |= 1 << i
+        return out
+
+    def cover_mask(self, keys: Iterable[Any], all_mask: int) -> int:
+        covered = 0
+        for k in keys:
+            m = self.get_mask(k)
+            if m:
+                covered |= m
+                if covered == all_mask:
+                    return all_mask
+        return covered
+
+    def merge_shifted(self, other: "_BitsetMap", shift: int, new_total: int) -> None:
+        mm = self.multi_mask
+        sp = self.small_pos
+        promote_thresh = max(16, new_total >> 5)
+        for k, omask in other.multi_mask.items():
+            shifted = omask << shift
+            if k in mm:
+                mm[k] |= shifted
+            elif k in sp:
+                cur = sp.pop(k)
+                cur_mask = (1 << cur) if isinstance(cur, int) else _idxs_to_mask(cur)
+                mm[k] = cur_mask | shifted
+            else:
+                mm[k] = shifted
+        for k, ocur in other.small_pos.items():
+            if isinstance(ocur, int):
+                self.add(k, ocur + shift, new_total)
+            else:
+                shifted_list = [i + shift for i in ocur]
+                if k in mm:
+                    mm[k] |= _idxs_to_mask(shifted_list)
+                elif k in sp:
+                    cur = sp[k]
+                    merged = ([cur] if isinstance(cur, int) else cur) + shifted_list
+                    if len(merged) >= promote_thresh:
+                        mm[k] = _idxs_to_mask(merged)
+                        del sp[k]
+                    else:
+                        sp[k] = merged
+                else:
+                    if len(shifted_list) >= promote_thresh:
+                        mm[k] = _idxs_to_mask(shifted_list)
+                    else:
+                        sp[k] = shifted_list
+
+
+def _mask_has_hit(
+    mask: int,
+    pids: List[str],
+    pid: str,
+    dataset: PDData,
+    require: Dict[str, int],
+    seed_pid: Optional[int],
+) -> bool:
+    while mask:
+        lsb = mask & -mask
+        other_pid = pids[lsb.bit_length() - 1]
+        mask ^= lsb
+        if seed_pid is not None and require.get(other_pid) == seed_pid:
+            continue
+        if dataset.has_post_cluster_conflict(pid, other_pid):
+            return True
+    return False
+
+
+class _PubBitsetIndex:
+    """Exact bitset index for one strict publisher key: zero caps, zero eviction."""
+
+    __slots__ = ("pids", "all_mask", "strict_mask", "sids", "ev_keys", "reprints", "no_yr_mask", "years", "abs_ev")
+
+    def __init__(self) -> None:
+        self.pids: List[str] = []
+        self.all_mask: int = 0
+        self.strict_mask: int = 0
+        self.sids = _BitsetMap()
+        self.ev_keys = _BitsetMap()
+        self.reprints = _BitsetMap()
+        self.no_yr_mask: int = 0
+        self.years = _BitsetMap()
+        self.abs_ev: Optional[_AbsWordsSummary] = None
+
+    def add_paper(
+        self,
+        pid: str,
+        paper: Paper,
+        sid: str,
+        ev_keys: FrozenSet[Tuple[str, str]],
+        abs_words: Optional[FrozenSet[str]],
+    ) -> None:
+        idx = len(self.pids)
+        self.pids.append(pid)
+        n = idx + 1
+        bit = 1 << idx
+        self.all_mask |= bit
+        if _is_strict_publisher(paper):
+            self.strict_mask |= bit
+        self.sids.add(sid, idx, n)
+        for k in ev_keys:
+            self.ev_keys.add(k, idx, n)
+        if paper.title and (sur := _surname(paper)):
+            self.reprints.add((paper.title, sur), idx, n)
+            if _short_title(paper):
+                yr = _year(paper)
+                if yr:
+                    self.years.add(yr, idx, n)
+                else:
+                    self.no_yr_mask |= bit
+        if idx == 0:
+            self.abs_ev = _AbsWordsSummary(abs_words) if abs_words is not None else None
+        elif self.abs_ev is not None and not self.abs_ev.add_words(abs_words):
+            self.abs_ev = None
 
     @classmethod
-    def from_paper(cls, paper: Paper) -> Optional["_PubReprintSummary"]:
-        if not paper.title:
-            return None
-        surname = _surname(paper)
-        if not surname:
-            return None
-        return cls(paper.title, surname, _short_title(paper), _year(paper))
+    def from_by_sid(cls, by_sid: Dict[str, List[str]], dataset: PDData) -> "_PubBitsetIndex":
+        out = cls()
+        for sid, pids in by_sid.items():
+            for pid in pids:
+                p = dataset.papers[pid]
+                out.add_paper(pid, p, sid, _exact_evidence_keys(p), _long_abstract_words(p))
+        return out
 
-    def add_paper(self, paper: Paper) -> bool:
-        if paper.title != self.title or _surname(paper) != self.surname:
-            return False
+    def merge_from(self, other: "_PubBitsetIndex") -> None:
+        shift = len(self.pids)
+        self.pids.extend(other.pids)
+        n = len(self.pids)
+        self.all_mask |= other.all_mask << shift
+        self.strict_mask |= other.strict_mask << shift
+        self.no_yr_mask |= other.no_yr_mask << shift
+        self.sids.merge_shifted(other.sids, shift, n)
+        self.ev_keys.merge_shifted(other.ev_keys, shift, n)
+        self.reprints.merge_shifted(other.reprints, shift, n)
+        self.years.merge_shifted(other.years, shift, n)
+        if self.abs_ev is not None:
+            if other.abs_ev is None or not self.abs_ev.merge_from(other.abs_ev):
+                self.abs_ev = None
+
+    def uncovered_mask(
+        self,
+        paper: Paper,
+        sid: str,
+        ev_keys: FrozenSet[Tuple[str, str]],
+        abs_words: Optional[FrozenSet[str]],
+    ) -> int:
+        target = self.all_mask if _is_strict_publisher(paper) else self.strict_mask
+        if not target:
+            return 0
+        if self.abs_ev is not None and self.abs_ev.matches_words(abs_words):
+            return 0
+        covered = self.sids.get_mask(sid)
+        if covered & target == target:
+            return 0
+        if ev_keys:
+            covered |= self.ev_keys.cover_mask(ev_keys, self.all_mask)
+            if covered & target == target:
+                return 0
+        if paper.title and (sur := _surname(paper)):
+            rep = self.reprints.get_mask((paper.title, sur))
+            if rep:
+                if _short_title(paper) and (yr := _year(paper)):
+                    yr_ok = self.no_yr_mask
+                    for y in range(yr - 2, yr + 3):
+                        yr_ok |= self.years.get_mask(y)
+                    rep &= yr_ok
+                covered |= rep
+        return target & ~covered
+
+
+class _BoilerBitsetIndex:
+    """Exact bitset index for boilerplate-titled records: zero signature caps."""
+
+    __slots__ = (
+        "pids",
+        "all_mask",
+        "ev_keys",
+        "has_sur_mask",
+        "surnames",
+        "has_yr_mask",
+        "years",
+        "has_doi_mask",
+        "doi_sufs",
+        "has_pmid_mask",
+        "pmids",
+        "has_pdf_mask",
+        "pdfs",
+        "abs_ev",
+    )
+
+    def __init__(self) -> None:
+        self.pids: List[str] = []
+        self.all_mask: int = 0
+        self.ev_keys = _BitsetMap()
+        self.has_sur_mask: int = 0
+        self.surnames = _BitsetMap()
+        self.has_yr_mask: int = 0
+        self.years = _BitsetMap()
+        self.has_doi_mask: int = 0
+        self.doi_sufs = _BitsetMap()
+        self.has_pmid_mask: int = 0
+        self.pmids = _BitsetMap()
+        self.has_pdf_mask: int = 0
+        self.pdfs = _BitsetMap()
+        self.abs_ev: Optional[_AbsWordsSummary] = None
+
+    def add_paper(
+        self,
+        pid: str,
+        paper: Paper,
+        ev_keys: FrozenSet[Tuple[str, str]],
+        abs_words: Optional[FrozenSet[str]],
+    ) -> None:
+        idx = len(self.pids)
+        self.pids.append(pid)
+        n = idx + 1
+        bit = 1 << idx
+        self.all_mask |= bit
+        for k in ev_keys:
+            self.ev_keys.add(k, idx, n)
+        if sur := _surname(paper):
+            self.has_sur_mask |= bit
+            self.surnames.add(sur, idx, n)
+        if yr := _year(paper):
+            self.has_yr_mask |= bit
+            self.years.add(yr, idx, n)
+        if dsuf := _doi_suffix(paper):
+            self.has_doi_mask |= bit
+            self.doi_sufs.add(dsuf, idx, n)
+        if paper.pmid:
+            self.has_pmid_mask |= bit
+            self.pmids.add(paper.pmid, idx, n)
+        if paper.pdf_hash:
+            self.has_pdf_mask |= bit
+            self.pdfs.add(paper.pdf_hash, idx, n)
+        if idx == 0:
+            self.abs_ev = _AbsWordsSummary(abs_words) if abs_words is not None else None
+        elif self.abs_ev is not None and not self.abs_ev.add_words(abs_words):
+            self.abs_ev = None
+
+    @classmethod
+    def from_buckets(cls, by_pdf: Dict[Optional[str], _BoilerplateBucket], dataset: PDData) -> "_BoilerBitsetIndex":
+        out = cls()
+        for bucket in by_pdf.values():
+            for pid in bucket.pids:
+                p = dataset.papers[pid]
+                out.add_paper(pid, p, _exact_evidence_keys(p), _long_abstract_words(p))
+        return out
+
+    def merge_from(self, other: "_BoilerBitsetIndex") -> None:
+        shift = len(self.pids)
+        self.pids.extend(other.pids)
+        n = len(self.pids)
+        self.all_mask |= other.all_mask << shift
+        self.has_sur_mask |= other.has_sur_mask << shift
+        self.has_yr_mask |= other.has_yr_mask << shift
+        self.has_doi_mask |= other.has_doi_mask << shift
+        self.has_pmid_mask |= other.has_pmid_mask << shift
+        self.has_pdf_mask |= other.has_pdf_mask << shift
+        self.ev_keys.merge_shifted(other.ev_keys, shift, n)
+        self.surnames.merge_shifted(other.surnames, shift, n)
+        self.years.merge_shifted(other.years, shift, n)
+        self.doi_sufs.merge_shifted(other.doi_sufs, shift, n)
+        self.pmids.merge_shifted(other.pmids, shift, n)
+        self.pdfs.merge_shifted(other.pdfs, shift, n)
+        if self.abs_ev is not None:
+            if other.abs_ev is None or not self.abs_ev.merge_from(other.abs_ev):
+                self.abs_ev = None
+
+    def uncovered_disagrees_mask(
+        self,
+        paper: Paper,
+        non_container_pdf: Optional[str],
+        ev_keys: FrozenSet[Tuple[str, str]],
+        abs_words: Optional[FrozenSet[str]],
+    ) -> int:
+        if self.abs_ev is not None and self.abs_ev.matches_words(abs_words):
+            return 0
+        dis = 0
+        sur = _surname(paper)
+        if sur and self.has_sur_mask:
+            dis |= self.has_sur_mask & ~self.surnames.get_mask(sur)
         yr = _year(paper)
-        if yr > 0:
-            if self.max_year == 0:
-                self.min_year = yr
-                self.max_year = yr
-            else:
-                if yr < self.min_year:
-                    self.min_year = yr
-                if yr > self.max_year:
-                    self.max_year = yr
-        return True
+        if yr and self.has_yr_mask:
+            near = self.years.get_mask(yr - 1) | self.years.get_mask(yr) | self.years.get_mask(yr + 1)
+            dis |= self.has_yr_mask & ~near
+        dsuf = _doi_suffix(paper)
+        if dsuf and self.has_doi_mask:
+            dis |= self.has_doi_mask & ~self.doi_sufs.get_mask(dsuf)
+        if paper.pmid and self.has_pmid_mask:
+            dis |= self.has_pmid_mask & ~self.pmids.get_mask(paper.pmid)
+        if paper.pdf_hash and self.has_pdf_mask:
+            pm = self.has_pdf_mask & ~self.pdfs.get_mask(paper.pdf_hash)
+            if sur and pm:
+                pm &= ~self.surnames.get_mask(sur)
+            dis |= pm
+        if not dis:
+            return 0
+        if non_container_pdf and self.has_pdf_mask:
+            dis &= ~self.pdfs.get_mask(non_container_pdf)
+            if not dis:
+                return 0
+        if ev_keys:
+            dis &= ~self.ev_keys.cover_mask(ev_keys, self.all_mask)
+        return dis
 
-    def merge_from(self, other: "_PubReprintSummary") -> bool:
-        if self.title != other.title or self.surname != other.surname:
-            return False
-        if other.max_year > 0:
-            if self.max_year == 0:
-                self.min_year = other.min_year
-                self.max_year = other.max_year
-            else:
-                if other.min_year < self.min_year:
-                    self.min_year = other.min_year
-                if other.max_year > self.max_year:
-                    self.max_year = other.max_year
-        return True
 
-    def exempts_paper(self, paper: Paper) -> bool:
-        if paper.title != self.title or _surname(paper) != self.surname:
-            return False
-        if not self.is_short or self.max_year == 0:
-            return True
+class _IdBitsetIndex:
+    """Exact bitset index for corroborated DOI-suffix or PMID conflicts."""
+
+    __slots__ = (
+        "pids",
+        "all_mask",
+        "id_vals",
+        "ev_keys",
+        "has_sur_mask",
+        "surnames",
+        "short_mask",
+        "has_yr_mask",
+        "years",
+        "abs_ev",
+    )
+
+    def __init__(self) -> None:
+        self.pids: List[str] = []
+        self.all_mask: int = 0
+        self.id_vals = _BitsetMap()
+        self.ev_keys = _BitsetMap()
+        self.has_sur_mask: int = 0
+        self.surnames = _BitsetMap()
+        self.short_mask: int = 0
+        self.has_yr_mask: int = 0
+        self.years = _BitsetMap()
+        self.abs_ev: Optional[_AbsWordsSummary] = None
+
+    def add_paper(
+        self,
+        pid: str,
+        paper: Paper,
+        id_val: str,
+        ev_keys: FrozenSet[Tuple[str, str]],
+        abs_words: Optional[FrozenSet[str]],
+    ) -> None:
+        idx = len(self.pids)
+        self.pids.append(pid)
+        n = idx + 1
+        bit = 1 << idx
+        self.all_mask |= bit
+        self.id_vals.add(id_val, idx, n)
+        for k in ev_keys:
+            self.ev_keys.add(k, idx, n)
+        if sur := _surname(paper):
+            self.has_sur_mask |= bit
+            self.surnames.add(sur, idx, n)
+        if _short_title(paper):
+            self.short_mask |= bit
+        if yr := _year(paper):
+            self.has_yr_mask |= bit
+            self.years.add(yr, idx, n)
+        if idx == 0:
+            self.abs_ev = _AbsWordsSummary(abs_words) if abs_words is not None else None
+        elif self.abs_ev is not None and not self.abs_ev.add_words(abs_words):
+            self.abs_ev = None
+
+    @classmethod
+    def from_by_val(cls, by_val: Dict[str, List[str]], dataset: PDData) -> "_IdBitsetIndex":
+        out = cls()
+        for val, pids in by_val.items():
+            for pid in pids:
+                p = dataset.papers[pid]
+                out.add_paper(pid, p, val, _exact_evidence_keys(p), _long_abstract_words(p))
+        return out
+
+    def merge_from(self, other: "_IdBitsetIndex") -> None:
+        shift = len(self.pids)
+        self.pids.extend(other.pids)
+        n = len(self.pids)
+        self.all_mask |= other.all_mask << shift
+        self.has_sur_mask |= other.has_sur_mask << shift
+        self.short_mask |= other.short_mask << shift
+        self.has_yr_mask |= other.has_yr_mask << shift
+        self.id_vals.merge_shifted(other.id_vals, shift, n)
+        self.ev_keys.merge_shifted(other.ev_keys, shift, n)
+        self.surnames.merge_shifted(other.surnames, shift, n)
+        self.years.merge_shifted(other.years, shift, n)
+        if self.abs_ev is not None:
+            if other.abs_ev is None or not self.abs_ev.merge_from(other.abs_ev):
+                self.abs_ev = None
+
+    def uncovered_disagrees_mask(
+        self,
+        paper: Paper,
+        id_val: str,
+        ev_keys: FrozenSet[Tuple[str, str]],
+        abs_words: Optional[FrozenSet[str]],
+    ) -> int:
+        if self.abs_ev is not None and self.abs_ev.matches_words(abs_words):
+            return 0
+        diff_id = self.all_mask & ~self.id_vals.get_mask(id_val)
+        if not diff_id:
+            return 0
+        sur = _surname(paper)
         yr = _year(paper)
-        return yr == 0 or (abs(yr - self.min_year) < 3 and abs(yr - self.max_year) < 3)
+        is_short = _short_title(paper)
+        corrob = 0
+        if sur and self.has_sur_mask:
+            diff_sur = self.has_sur_mask & ~self.surnames.get_mask(sur)
+            if diff_sur:
+                if is_short:
+                    corrob |= diff_sur & self.short_mask
+                if yr and self.has_yr_mask:
+                    near3 = 0
+                    for y in range(yr - 2, yr + 3):
+                        near3 |= self.years.get_mask(y)
+                    corrob |= diff_sur & (self.has_yr_mask & ~near3)
+        if is_short and yr and self.has_yr_mask:
+            near5 = 0
+            for y in range(yr - 4, yr + 5):
+                near5 |= self.years.get_mask(y)
+            far5_short = self.short_mask & (self.has_yr_mask & ~near5)
+            if sur:
+                far5_short &= ~self.has_sur_mask
+            corrob |= far5_short
+        dis = diff_id & corrob
+        if not dis:
+            return 0
+        if ev_keys:
+            dis &= ~self.ev_keys.cover_mask(ev_keys, self.all_mask)
+        return dis
 
-    def exempts_summary(self, other: "_PubReprintSummary") -> bool:
-        if self.title != other.title or self.surname != other.surname:
-            return False
-        if not self.is_short or self.max_year == 0 or other.max_year == 0:
-            return True
-        return abs(self.min_year - other.max_year) < 3 and abs(self.max_year - other.min_year) < 3
+
+class _HeaderBitsetIndex:
+    """Exact bitset index for running-header conflicts on one title."""
+
+    __slots__ = ("pids", "all_mask", "hashes", "surnames", "ev_keys", "abs_ev")
+
+    def __init__(self) -> None:
+        self.pids: List[str] = []
+        self.all_mask: int = 0
+        self.hashes = _BitsetMap()
+        self.surnames = _BitsetMap()
+        self.ev_keys = _BitsetMap()
+        self.abs_ev: Optional[_AbsWordsSummary] = None
+
+    def add_paper(
+        self,
+        pid: str,
+        paper: Paper,
+        pdf_hash: str,
+        ev_keys: FrozenSet[Tuple[str, str]],
+        abs_words: Optional[FrozenSet[str]],
+    ) -> None:
+        idx = len(self.pids)
+        self.pids.append(pid)
+        n = idx + 1
+        self.all_mask |= 1 << idx
+        self.hashes.add(pdf_hash, idx, n)
+        if sur := _surname(paper):
+            self.surnames.add(sur, idx, n)
+        for k in ev_keys:
+            self.ev_keys.add(k, idx, n)
+        if idx == 0:
+            self.abs_ev = _AbsWordsSummary(abs_words) if abs_words is not None else None
+        elif self.abs_ev is not None and not self.abs_ev.add_words(abs_words):
+            self.abs_ev = None
+
+    @classmethod
+    def from_by_hash(cls, by_hash: Dict[str, List[str]], dataset: PDData) -> "_HeaderBitsetIndex":
+        out = cls()
+        for h, pids in by_hash.items():
+            for pid in pids:
+                p = dataset.papers[pid]
+                out.add_paper(pid, p, h, _exact_evidence_keys(p), _long_abstract_words(p))
+        return out
+
+    def merge_from(self, other: "_HeaderBitsetIndex") -> None:
+        shift = len(self.pids)
+        self.pids.extend(other.pids)
+        n = len(self.pids)
+        self.all_mask |= other.all_mask << shift
+        self.hashes.merge_shifted(other.hashes, shift, n)
+        self.surnames.merge_shifted(other.surnames, shift, n)
+        self.ev_keys.merge_shifted(other.ev_keys, shift, n)
+        if self.abs_ev is not None:
+            if other.abs_ev is None or not self.abs_ev.merge_from(other.abs_ev):
+                self.abs_ev = None
+
+    def uncovered_disagrees_mask(
+        self,
+        paper: Paper,
+        pdf_hash: str,
+        ev_keys: FrozenSet[Tuple[str, str]],
+        abs_words: Optional[FrozenSet[str]],
+    ) -> int:
+        if self.abs_ev is not None and self.abs_ev.matches_words(abs_words):
+            return 0
+        dis = self.all_mask & ~self.hashes.get_mask(pdf_hash)
+        if not dis:
+            return 0
+        if sur := _surname(paper):
+            dis &= ~self.surnames.get_mask(sur)
+            if not dis:
+                return 0
+        if ev_keys:
+            dis &= ~self.ev_keys.cover_mask(ev_keys, self.all_mask)
+        return dis
 
 
 _KEY_COVER_MAX_MULTI = 512
@@ -1027,395 +1446,6 @@ class _BucketEvidence:
         return False
 
 
-class _PubExemptGroup:
-    """Combined O(1) work-evidence + reprint + single-sid exemption summary for one publisher subset."""
-
-    __slots__ = ("ev", "reprint", "only_sid")
-
-    def __init__(
-        self,
-        ev: Optional[_BucketEvidence],
-        reprint: Optional[_PubReprintSummary],
-        only_sid: Optional[str],
-    ) -> None:
-        self.ev = ev
-        self.reprint = reprint
-        self.only_sid = only_sid
-
-    @classmethod
-    def from_paper(
-        cls,
-        paper: Paper,
-        sid: Optional[str],
-        ev_keys: FrozenSet[Tuple[str, str]],
-        abs_words: Optional[FrozenSet[str]],
-    ) -> Optional["_PubExemptGroup"]:
-        ev = _BucketEvidence.from_paper(ev_keys, abs_words)
-        rep = _PubReprintSummary.from_paper(paper)
-        return cls(ev, rep, sid) if (ev is not None or rep is not None or sid is not None) else None
-
-    def copy(self) -> "_PubExemptGroup":
-        ev = self.ev.copy() if self.ev is not None else None
-        rep = (
-            _PubReprintSummary(self.reprint.title, self.reprint.surname, self.reprint.is_short, 0)
-            if self.reprint is not None
-            else None
-        )
-        if rep is not None and self.reprint is not None:
-            rep.min_year = self.reprint.min_year
-            rep.max_year = self.reprint.max_year
-        return _PubExemptGroup(ev, rep, self.only_sid)
-
-    def _ev_would_survive(self, ev_keys: FrozenSet[Tuple[str, str]], abs_words: Optional[FrozenSet[str]]) -> bool:
-        if self.ev is None:
-            return False
-        if (self.ev.keys is not None or self.ev.key_cover is not None) and bool(ev_keys):
-            return True
-        if self.ev.abs_summary is not None and abs_words is not None and self.ev.abs_summary.matches_words(abs_words):
-            return True
-        return False
-
-    def _ev_bucket_would_survive(self, other_ev: Optional[_BucketEvidence]) -> bool:
-        if self.ev is None or other_ev is None:
-            return False
-        if (self.ev.keys is not None or self.ev.key_cover is not None) and (
-            other_ev.keys is not None or other_ev.key_cover is not None
-        ):
-            return True
-        if (
-            self.ev.abs_summary is not None
-            and other_ev.abs_summary is not None
-            and self.ev.abs_summary.matches_summary(other_ev.abs_summary)
-        ):
-            return True
-        return False
-
-    def _rep_would_survive(self, paper: Paper) -> bool:
-        if self.reprint is None:
-            return False
-        if paper.title != self.reprint.title or _surname(paper) != self.reprint.surname:
-            return False
-        if self.reprint.is_short and self.reprint.max_year > 0:
-            yr = _year(paper)
-            if yr > 0 and (abs(yr - self.reprint.min_year) >= 3 or abs(yr - self.reprint.max_year) >= 3):
-                return False
-        return True
-
-    def add_paper_lossless(
-        self,
-        paper: Paper,
-        sid: Optional[str],
-        ev_keys: FrozenSet[Tuple[str, str]],
-        abs_words: Optional[FrozenSet[str]],
-        p_has_ev: bool,
-        p_has_rep: bool,
-    ) -> bool:
-        if (self.ev is not None) != p_has_ev or (self.reprint is not None) != p_has_rep:
-            return False
-        if not p_has_ev and not p_has_rep:
-            return self.only_sid is not None and self.only_sid == sid
-        if p_has_ev:
-            assert self.ev is not None
-            self_has_keys = self.ev.keys is not None or self.ev.key_cover is not None
-            if self_has_keys != bool(ev_keys):
-                return False
-            if self_has_keys and (self.only_sid is None or self.only_sid != sid):
-                if self.ev.key_cover is not None or self.ev.keys != ev_keys:
-                    return False
-            if (self.ev.abs_summary is None) != (abs_words is None):
-                return False
-            if (
-                self.ev.abs_summary is not None
-                and abs_words is not None
-                and self.ev.abs_summary.common_words != abs_words
-            ):
-                return False
-        if p_has_rep and not self._rep_would_survive(paper):
-            return False
-        if p_has_ev:
-            assert self.ev is not None
-            if not self.ev.add_paper(ev_keys, abs_words):
-                self.ev = None
-        if p_has_rep:
-            assert self.reprint is not None
-            if not self.reprint.add_paper(paper):
-                self.reprint = None
-        if self.only_sid != sid:
-            self.only_sid = None
-        return self.ev is not None or self.reprint is not None or self.only_sid is not None
-
-    def paper_compat_score(
-        self,
-        paper: Paper,
-        sid: Optional[str],
-        ev_keys: FrozenSet[Tuple[str, str]],
-        abs_words: Optional[FrozenSet[str]],
-    ) -> Optional[Tuple[int, int, int, int, int, int]]:
-        ev_ok = self._ev_would_survive(ev_keys, abs_words)
-        rep_ok = self._rep_would_survive(paper)
-        sid_ok = self.only_sid is not None and self.only_sid == sid
-        if not (ev_ok or rep_ok or sid_ok):
-            return None
-        ev_subset = 0
-        key_overlap = 0
-        if ev_ok and self.ev is not None and self.ev.keys is not None and ev_keys:
-            key_overlap = len(self.ev.keys & ev_keys)
-            if self.ev.keys.issubset(ev_keys):
-                ev_subset = 1
-        preserved = int(ev_ok) + int(rep_ok) + int(sid_ok)
-        lost = (
-            int(self.ev is not None and not ev_ok)
-            + int(self.reprint is not None and not rep_ok)
-            + int(self.only_sid is not None and not sid_ok)
-        )
-        keep_sid = int(self.only_sid is None or sid_ok)
-        return (int(sid_ok), keep_sid, ev_subset, key_overlap, preserved, -lost)
-
-    def add_paper_if_compatible(
-        self,
-        paper: Paper,
-        sid: Optional[str],
-        ev_keys: FrozenSet[Tuple[str, str]],
-        abs_words: Optional[FrozenSet[str]],
-    ) -> bool:
-        ev_ok = self._ev_would_survive(ev_keys, abs_words)
-        rep_ok = self._rep_would_survive(paper)
-        sid_ok = self.only_sid is not None and self.only_sid == sid
-        if not (ev_ok or rep_ok or sid_ok):
-            return False
-        if ev_ok:
-            assert self.ev is not None
-            if not self.ev.add_paper(ev_keys, abs_words):
-                self.ev = None
-        else:
-            self.ev = None
-        if rep_ok:
-            assert self.reprint is not None
-            if not self.reprint.add_paper(paper):
-                self.reprint = None
-        else:
-            self.reprint = None
-        if not sid_ok:
-            self.only_sid = None
-        return self.ev is not None or self.reprint is not None or self.only_sid is not None
-
-    def merge_lossless(self, other: "_PubExemptGroup") -> bool:
-        has_ev = self.ev is not None
-        has_rep = self.reprint is not None
-        if has_ev != (other.ev is not None) or has_rep != (other.reprint is not None):
-            return False
-        if not has_ev and not has_rep:
-            return self.only_sid is not None and self.only_sid == other.only_sid
-        if has_ev:
-            assert self.ev is not None and other.ev is not None
-            self_has_keys = self.ev.keys is not None or self.ev.key_cover is not None
-            oth_has_keys = other.ev.keys is not None or other.ev.key_cover is not None
-            if self_has_keys != oth_has_keys:
-                return False
-            if self_has_keys and (self.only_sid is None or self.only_sid != other.only_sid):
-                if self.ev.key_cover is not None or other.ev.key_cover is not None or self.ev.keys != other.ev.keys:
-                    return False
-            if (self.ev.abs_summary is None) != (other.ev.abs_summary is None):
-                return False
-            if (
-                self.ev.abs_summary is not None
-                and other.ev.abs_summary is not None
-                and self.ev.abs_summary.common_words != other.ev.abs_summary.common_words
-            ):
-                return False
-        if has_rep:
-            assert self.reprint is not None and other.reprint is not None
-            if not self.reprint.exempts_summary(other.reprint):
-                return False
-        if has_ev:
-            assert self.ev is not None
-            if not self.ev.merge_from(other.ev):
-                self.ev = None
-        if has_rep:
-            assert self.reprint is not None and other.reprint is not None
-            if not self.reprint.merge_from(other.reprint):
-                self.reprint = None
-        if self.only_sid != other.only_sid:
-            self.only_sid = None
-        return self.ev is not None or self.reprint is not None or self.only_sid is not None
-
-    def group_compat_score(self, other: "_PubExemptGroup") -> Optional[Tuple[int, int, int, int, int]]:
-        ev_ok = self._ev_bucket_would_survive(other.ev)
-        rep_ok = self.reprint is not None and other.reprint is not None and self.reprint.exempts_summary(other.reprint)
-        sid_ok = self.only_sid is not None and self.only_sid == other.only_sid
-        if not (ev_ok or rep_ok or sid_ok):
-            return None
-        ev_subset = 0
-        key_overlap = 0
-        if (
-            ev_ok
-            and self.ev is not None
-            and other.ev is not None
-            and self.ev.keys is not None
-            and other.ev.keys is not None
-        ):
-            key_overlap = len(self.ev.keys & other.ev.keys)
-            if self.ev.keys.issubset(other.ev.keys):
-                ev_subset = 1
-        preserved = int(ev_ok) + int(rep_ok) + int(sid_ok)
-        lost = (
-            int(self.ev is not None and not ev_ok)
-            + int(self.reprint is not None and not rep_ok)
-            + int(self.only_sid is not None and not sid_ok)
-        )
-        return (int(sid_ok), ev_subset, key_overlap, preserved, -lost)
-
-    def merge_if_compatible(self, other: "_PubExemptGroup") -> bool:
-        ev_ok = self._ev_bucket_would_survive(other.ev)
-        rep_ok = self.reprint is not None and other.reprint is not None and self.reprint.exempts_summary(other.reprint)
-        sid_ok = self.only_sid is not None and self.only_sid == other.only_sid
-        if not (ev_ok or rep_ok or sid_ok):
-            return False
-        if ev_ok:
-            assert self.ev is not None
-            if not self.ev.merge_from(other.ev):
-                self.ev = None
-        else:
-            self.ev = None
-        if rep_ok:
-            assert self.reprint is not None and other.reprint is not None
-            if not self.reprint.merge_from(other.reprint):
-                self.reprint = None
-        else:
-            self.reprint = None
-        if not sid_ok:
-            self.only_sid = None
-        return self.ev is not None or self.reprint is not None or self.only_sid is not None
-
-    def exempts_group(self, other: "_PubExemptGroup") -> bool:
-        if self.reprint is not None and other.reprint is not None and self.reprint.exempts_summary(other.reprint):
-            return True
-        if self.ev is not None and self.ev.exempts_bucket(other.ev):
-            return True
-        return False
-
-
-_PUB_COVER_MAX = 8
-
-
-def _pub_cover_compact_one(cover: List[_PubExemptGroup]) -> bool:
-    """Merge the oldest compatible group into an existing multi-sid group (or best pair) to free one slot."""
-    multi_idxs = [i for i, g in enumerate(cover) if g.only_sid is None]
-    for mi in multi_idxs:
-        gm = cover[mi]
-        for j, gj in enumerate(cover):
-            if j != mi and gm.merge_if_compatible(gj):
-                cover.pop(j)
-                return True
-    best_pair: Optional[Tuple[int, int]] = None
-    best_score: Optional[Tuple[int, int, int, int, int]] = None
-    m = len(cover)
-    for i in range(m):
-        gi = cover[i]
-        for j in range(i + 1, m):
-            gj = cover[j]
-            score = gi.group_compat_score(gj)
-            if score is not None and (best_score is None or score > best_score):
-                best_score = score
-                best_pair = (i, j)
-    if best_pair is None:
-        return False
-    i, j = best_pair
-    if cover[i].merge_if_compatible(cover[j]):
-        cover.pop(j)
-        return True
-    return False
-
-
-def _pub_cover_add(
-    cover: List[_PubExemptGroup],
-    paper: Paper,
-    sid: Optional[str],
-    ev_keys: FrozenSet[Tuple[str, str]],
-    abs_words: Optional[FrozenSet[str]],
-) -> Optional[List[_PubExemptGroup]]:
-    p_has_ev = bool(ev_keys) or abs_words is not None
-    p_has_rep = bool(paper.title and _surname(paper))
-    for idx, g in enumerate(cover):
-        if g.add_paper_lossless(paper, sid, ev_keys, abs_words, p_has_ev, p_has_rep):
-            if sid is not None and g.only_sid == sid and idx + 1 < len(cover):
-                cover.append(cover.pop(idx))
-            return cover
-    if len(cover) < _PUB_COVER_MAX:
-        g_new = _PubExemptGroup.from_paper(paper, sid, ev_keys, abs_words)
-        if g_new is not None:
-            cover.append(g_new)
-            return cover
-        return None
-    if sid is not None:
-        best_sid_idx = -1
-        best_sid_score: Optional[Tuple[int, int, int, int, int, int]] = None
-        for idx, g in enumerate(cover):
-            if g.only_sid == sid:
-                score = g.paper_compat_score(paper, sid, ev_keys, abs_words)
-                if score is not None and (best_sid_score is None or score > best_sid_score):
-                    best_sid_score = score
-                    best_sid_idx = idx
-        if best_sid_idx >= 0 and cover[best_sid_idx].add_paper_if_compatible(paper, sid, ev_keys, abs_words):
-            if best_sid_idx + 1 < len(cover):
-                cover.append(cover.pop(best_sid_idx))
-            return cover
-        g_new = _PubExemptGroup.from_paper(paper, sid, ev_keys, abs_words)
-        if g_new is not None and _pub_cover_compact_one(cover):
-            cover.append(g_new)
-            return cover
-    best_g: Optional[_PubExemptGroup] = None
-    best_score: Optional[Tuple[int, int, int, int, int, int]] = None
-    for g in cover:
-        score = g.paper_compat_score(paper, sid, ev_keys, abs_words)
-        if score is not None and (best_score is None or score > best_score):
-            best_score = score
-            best_g = g
-    if best_g is not None and best_g.add_paper_if_compatible(paper, sid, ev_keys, abs_words):
-        return cover
-    return None
-
-
-def _pub_cover_merge(
-    dest_cov: List[_PubExemptGroup],
-    oth_cov: List[_PubExemptGroup],
-) -> Optional[List[_PubExemptGroup]]:
-    for og in oth_cov:
-        if any(dg.merge_lossless(og) for dg in dest_cov):
-            continue
-        if len(dest_cov) < _PUB_COVER_MAX:
-            dest_cov.append(og.copy())
-            continue
-        if og.only_sid is not None and not any(dg.only_sid == og.only_sid for dg in dest_cov):
-            if _pub_cover_compact_one(dest_cov):
-                dest_cov.append(og.copy())
-                continue
-        best_dg: Optional[_PubExemptGroup] = None
-        best_score: Optional[Tuple[int, int, int, int, int]] = None
-        for dg in dest_cov:
-            score = dg.group_compat_score(og)
-            if score is not None and (best_score is None or score > best_score):
-                best_score = score
-                best_dg = dg
-        if best_dg is not None and best_dg.merge_if_compatible(og):
-            continue
-        return None
-    return dest_cov
-
-
-def _strip_only_sid(cov: Optional[List[_PubExemptGroup]]) -> Optional[List[_PubExemptGroup]]:
-    if not cov:
-        return None
-    out: List[_PubExemptGroup] = []
-    for g in cov:
-        if g.ev is None and g.reprint is None:
-            return None
-        c = g.copy()
-        c.only_sid = None
-        out.append(c)
-    return out
-
-
 class _GroupConflictIndex:
     """Per-cluster O(1) conflict-screening index with lazy slots so inert singletons stay tiny."""
 
@@ -1425,23 +1455,27 @@ class _GroupConflictIndex:
         "work_ids",
         "group_ev",
         "pub_by_key",
-        "pub_sid_ev",
-        "pub_exempt",
+        "pub_ev",
+        "pub_bitsets",
         "strict_pub_keys",
         "doi_by_suffix",
         "doi_meta",
         "doi_ev",
+        "doi_bitset",
         "pmid_by_val",
         "pmid_meta",
         "pmid_ev",
+        "pmid_bitset",
         "headers_by_title",
         "header_ev",
+        "header_bitsets",
         "notices",
         "notice_ev",
         "non_notices",
         "non_notice_ev",
         "boiler_by_pdf",
         "boiler_all",
+        "boiler_bitset",
     )
 
     def __init__(self) -> None:
@@ -1450,23 +1484,27 @@ class _GroupConflictIndex:
         self.work_ids: Optional[Set[Tuple[str, str]]] = None
         self.group_ev: Optional[_BucketEvidence] = None
         self.pub_by_key: Optional[Dict[str, Dict[str, List[str]]]] = None
-        self.pub_sid_ev: Optional[Dict[str, Dict[str, Optional[List[_PubExemptGroup]]]]] = None
-        self.pub_exempt: Optional[Dict[str, Optional[List[_PubExemptGroup]]]] = None
+        self.pub_ev: Optional[Dict[str, Optional[_BucketEvidence]]] = None
+        self.pub_bitsets: Optional[Dict[str, _PubBitsetIndex]] = None
         self.strict_pub_keys: Optional[Set[str]] = None
         self.doi_by_suffix: Optional[Dict[str, List[str]]] = None
         self.doi_meta: Optional[_IdCorroborationMeta] = None
         self.doi_ev: Optional[_BucketEvidence] = None
+        self.doi_bitset: Optional[_IdBitsetIndex] = None
         self.pmid_by_val: Optional[Dict[str, List[str]]] = None
         self.pmid_meta: Optional[_IdCorroborationMeta] = None
         self.pmid_ev: Optional[_BucketEvidence] = None
+        self.pmid_bitset: Optional[_IdBitsetIndex] = None
         self.headers_by_title: Optional[Dict[str, Dict[str, List[str]]]] = None
         self.header_ev: Optional[Dict[str, Optional[_BucketEvidence]]] = None
+        self.header_bitsets: Optional[Dict[str, _HeaderBitsetIndex]] = None
         self.notices: Optional[List[str]] = None
         self.notice_ev: Optional[_BucketEvidence] = None
         self.non_notices: Optional[List[str]] = None
         self.non_notice_ev: Optional[_BucketEvidence] = None
         self.boiler_by_pdf: Optional[Dict[Optional[str], _BoilerplateBucket]] = None
         self.boiler_all: Optional[_BoilerplateBucket] = None
+        self.boiler_bitset: Optional[_BoilerBitsetIndex] = None
 
     def all_pids(self) -> List[str]:
         if self.notices and self.non_notices:
@@ -1522,6 +1560,9 @@ class _GroupConflictIndex:
                 self.pmid_by_val.setdefault(paper.pmid, []).append(pid)
                 assert self.pmid_meta is not None
                 self.pmid_meta.add(paper)
+                if self.pmid_bitset is not None:
+                    ek, aw = _get_ev()
+                    self.pmid_bitset.add_paper(pid, paper, paper.pmid, ek, aw)
             if paper.arxiv_id:
                 self.work_ids.add(("arxiv_id", paper.arxiv_id))
         if paper.allow_merge_distinct_ids is not True and isinstance(paper.source_id, str):
@@ -1531,45 +1572,23 @@ class _GroupConflictIndex:
                 if key:
                     if self.pub_by_key is None:
                         self.pub_by_key = {}
-                        self.pub_exempt = {}
-                    assert self.pub_exempt is not None
+                        self.pub_ev = {}
+                    assert self.pub_ev is not None
                     is_new_pub = key not in self.pub_by_key
                     by_sid = self.pub_by_key.setdefault(key, {})
+                    by_sid.setdefault(sid, []).append(pid)
                     if is_new_pub:
-                        by_sid[sid] = [pid]
                         ek, aw = _get_ev()
-                        g0 = _PubExemptGroup.from_paper(paper, sid, ek, aw)
-                        self.pub_exempt[key] = [g0] if g0 is not None else None
+                        self.pub_ev[key] = _BucketEvidence.from_paper(ek, aw)
                     else:
-                        if sid not in by_sid:
-                            by_sid[sid] = [pid]
-                        else:
-                            sid_pids = by_sid[sid]
-                            if len(sid_pids) == 1:
-                                first_paper = dataset.papers[sid_pids[0]]
-                                first_g = _PubExemptGroup.from_paper(
-                                    first_paper,
-                                    None,
-                                    _exact_evidence_keys(first_paper),
-                                    _long_abstract_words(first_paper),
-                                )
-                                sid_cov: Optional[List[_PubExemptGroup]] = [first_g] if first_g is not None else None
-                                if sid_cov is not None:
-                                    ek, aw = _get_ev()
-                                    sid_cov = _pub_cover_add(sid_cov, paper, None, ek, aw)
-                                if self.pub_sid_ev is None:
-                                    self.pub_sid_ev = {}
-                                self.pub_sid_ev.setdefault(key, {})[sid] = sid_cov
-                            elif self.pub_sid_ev is not None and key in self.pub_sid_ev and sid in self.pub_sid_ev[key]:
-                                cur_scov = self.pub_sid_ev[key][sid]
-                                if cur_scov is not None:
-                                    ek, aw = _get_ev()
-                                    self.pub_sid_ev[key][sid] = _pub_cover_add(cur_scov, paper, None, ek, aw)
-                            sid_pids.append(pid)
-                        cover = self.pub_exempt[key]
-                        if cover is not None:
+                        cur_pev = self.pub_ev[key]
+                        if cur_pev is not None:
                             ek, aw = _get_ev()
-                            self.pub_exempt[key] = _pub_cover_add(cover, paper, sid, ek, aw)
+                            if not cur_pev.add_paper(ek, aw):
+                                self.pub_ev[key] = None
+                    if self.pub_bitsets is not None and key in self.pub_bitsets:
+                        ek, aw = _get_ev()
+                        self.pub_bitsets[key].add_paper(pid, paper, sid, ek, aw)
                     if _is_strict_publisher(paper):
                         if self.strict_pub_keys is None:
                             self.strict_pub_keys = set()
@@ -1588,6 +1607,9 @@ class _GroupConflictIndex:
             self.doi_by_suffix.setdefault(dsuf, []).append(pid)
             assert self.doi_meta is not None
             self.doi_meta.add(paper)
+            if self.doi_bitset is not None:
+                ek, aw = _get_ev()
+                self.doi_bitset.add_paper(pid, paper, dsuf, ek, aw)
         if pid in dataset.running_headers and paper.title and paper.pdf_hash:
             if self.headers_by_title is None:
                 self.headers_by_title = {}
@@ -1604,6 +1626,9 @@ class _GroupConflictIndex:
                     ek, aw = _get_ev()
                     if not cur_hev.add_paper(ek, aw):
                         self.header_ev[paper.title] = None
+            if self.header_bitsets is not None and paper.title in self.header_bitsets:
+                ek, aw = _get_ev()
+                self.header_bitsets[paper.title].add_paper(pid, paper, paper.pdf_hash, ek, aw)
         if pid in dataset.correction_notices:
             if self.notices is None:
                 self.notices = []
@@ -1639,15 +1664,56 @@ class _GroupConflictIndex:
                 or bucket.ev is not None
                 or self.boiler_all.count == 0
                 or self.boiler_all.ev is not None
+                or self.boiler_bitset is not None
             ):
                 ek, aw = _get_ev()
                 bucket.add(pid, paper, ek, aw)
                 self.boiler_all.add(pid, paper, ek, aw, track_pid=False)
+                if self.boiler_bitset is not None:
+                    self.boiler_bitset.add_paper(pid, paper, ek, aw)
             else:
                 bucket.add(pid, paper)
                 self.boiler_all.add(pid, paper, track_pid=False)
 
-    def merge_from(self, other: "_GroupConflictIndex") -> None:
+    def _get_pub_bitset(self, key: str, dataset: PDData) -> _PubBitsetIndex:
+        if self.pub_bitsets is None:
+            self.pub_bitsets = {}
+        pidx = self.pub_bitsets.get(key)
+        if pidx is None:
+            assert self.pub_by_key is not None
+            pidx = _PubBitsetIndex.from_by_sid(self.pub_by_key[key], dataset)
+            self.pub_bitsets[key] = pidx
+        return pidx
+
+    def _get_boiler_bitset(self, dataset: PDData) -> _BoilerBitsetIndex:
+        if self.boiler_bitset is None:
+            assert self.boiler_by_pdf is not None
+            self.boiler_bitset = _BoilerBitsetIndex.from_buckets(self.boiler_by_pdf, dataset)
+        return self.boiler_bitset
+
+    def _get_doi_bitset(self, dataset: PDData) -> _IdBitsetIndex:
+        if self.doi_bitset is None:
+            assert self.doi_by_suffix is not None
+            self.doi_bitset = _IdBitsetIndex.from_by_val(self.doi_by_suffix, dataset)
+        return self.doi_bitset
+
+    def _get_pmid_bitset(self, dataset: PDData) -> _IdBitsetIndex:
+        if self.pmid_bitset is None:
+            assert self.pmid_by_val is not None
+            self.pmid_bitset = _IdBitsetIndex.from_by_val(self.pmid_by_val, dataset)
+        return self.pmid_bitset
+
+    def _get_header_bitset(self, title: str, dataset: PDData) -> _HeaderBitsetIndex:
+        if self.header_bitsets is None:
+            self.header_bitsets = {}
+        hidx = self.header_bitsets.get(title)
+        if hidx is None:
+            assert self.headers_by_title is not None
+            hidx = _HeaderBitsetIndex.from_by_hash(self.headers_by_title[title], dataset)
+            self.header_bitsets[title] = hidx
+        return hidx
+
+    def merge_from(self, other: "_GroupConflictIndex", dataset: Optional[PDData] = None) -> None:
         if self.size == 0:
             self.group_ev = other.group_ev.copy() if other.group_ev is not None else None
         elif self.group_ev is not None and not self.group_ev.merge_from(other.group_ev):
@@ -1662,53 +1728,41 @@ class _GroupConflictIndex:
         if other.pub_by_key:
             if self.pub_by_key is None:
                 self.pub_by_key = other.pub_by_key
-                self.pub_sid_ev = other.pub_sid_ev
-                self.pub_exempt = other.pub_exempt
+                self.pub_ev = other.pub_ev
+                self.pub_bitsets = other.pub_bitsets
             else:
-                assert self.pub_exempt is not None and other.pub_exempt is not None
+                assert self.pub_ev is not None and other.pub_ev is not None
                 for key, oth_by_sid in other.pub_by_key.items():
                     if key not in self.pub_by_key:
                         self.pub_by_key[key] = oth_by_sid
-                        if other.pub_sid_ev is not None and key in other.pub_sid_ev:
-                            if self.pub_sid_ev is None:
-                                self.pub_sid_ev = {}
-                            self.pub_sid_ev[key] = other.pub_sid_ev[key]
-                        self.pub_exempt[key] = other.pub_exempt.get(key)
+                        self.pub_ev[key] = other.pub_ev.get(key)
+                        if other.pub_bitsets is not None and key in other.pub_bitsets:
+                            if self.pub_bitsets is None:
+                                self.pub_bitsets = {}
+                            self.pub_bitsets[key] = other.pub_bitsets[key]
                     else:
                         dest_by_sid = self.pub_by_key[key]
-                        dest_sevs = self.pub_sid_ev.get(key) if self.pub_sid_ev is not None else None
-                        oth_sevs = other.pub_sid_ev.get(key) if other.pub_sid_ev is not None else None
-                        dest_cov = self.pub_exempt.get(key)
-                        oth_cov = other.pub_exempt.get(key)
-                        dest_single_cov = _strip_only_sid(dest_cov) if len(dest_by_sid) == 1 else None
-                        oth_single_cov = _strip_only_sid(oth_cov) if len(oth_by_sid) == 1 else None
+                        if self.pub_bitsets is not None and key in self.pub_bitsets:
+                            dest_pidx = self.pub_bitsets[key]
+                            if other.pub_bitsets is not None and key in other.pub_bitsets:
+                                dest_pidx.merge_from(other.pub_bitsets[key])
+                            elif dataset is not None:
+                                for sid, pids in oth_by_sid.items():
+                                    for pid in pids:
+                                        p = dataset.papers[pid]
+                                        dest_pidx.add_paper(
+                                            pid, p, sid, _exact_evidence_keys(p), _long_abstract_words(p)
+                                        )
+                            else:
+                                del self.pub_bitsets[key]
                         for sid, pids in oth_by_sid.items():
                             if sid not in dest_by_sid:
                                 dest_by_sid[sid] = pids
-                                if oth_sevs is not None and sid in oth_sevs:
-                                    if self.pub_sid_ev is None:
-                                        self.pub_sid_ev = {}
-                                    if dest_sevs is None:
-                                        dest_sevs = self.pub_sid_ev.setdefault(key, {})
-                                    dest_sevs[sid] = oth_sevs[sid]
                             else:
-                                d_scov = (
-                                    dest_sevs[sid] if (dest_sevs is not None and sid in dest_sevs) else dest_single_cov
-                                )
-                                o_scov = oth_sevs[sid] if (oth_sevs is not None and sid in oth_sevs) else oth_single_cov
                                 dest_by_sid[sid].extend(pids)
-                                if self.pub_sid_ev is None:
-                                    self.pub_sid_ev = {}
-                                if dest_sevs is None:
-                                    dest_sevs = self.pub_sid_ev.setdefault(key, {})
-                                if d_scov is not None and o_scov is not None:
-                                    dest_sevs[sid] = _pub_cover_merge([g.copy() for g in d_scov], o_scov)
-                                else:
-                                    dest_sevs[sid] = None
-                        if dest_cov is None or oth_cov is None:
-                            self.pub_exempt[key] = None
-                        else:
-                            self.pub_exempt[key] = _pub_cover_merge(dest_cov, oth_cov)
+                        cur_pev = self.pub_ev[key]
+                        if cur_pev is not None and not cur_pev.merge_from(other.pub_ev.get(key)):
+                            self.pub_ev[key] = None
         if other.strict_pub_keys:
             if self.strict_pub_keys is None:
                 self.strict_pub_keys = set(other.strict_pub_keys)
@@ -1720,8 +1774,19 @@ class _GroupConflictIndex:
                 self.doi_by_suffix = other.doi_by_suffix
                 self.doi_meta = other.doi_meta
                 self.doi_ev = other.doi_ev
+                self.doi_bitset = other.doi_bitset
             else:
                 assert self.doi_meta is not None
+                if self.doi_bitset is not None:
+                    if other.doi_bitset is not None:
+                        self.doi_bitset.merge_from(other.doi_bitset)
+                    elif dataset is not None:
+                        for suf, pids in other.doi_by_suffix.items():
+                            for pid in pids:
+                                p = dataset.papers[pid]
+                                self.doi_bitset.add_paper(pid, p, suf, _exact_evidence_keys(p), _long_abstract_words(p))
+                    else:
+                        self.doi_bitset = None
                 for suf, pids in other.doi_by_suffix.items():
                     self.doi_by_suffix.setdefault(suf, []).extend(pids)
                 self.doi_meta.merge_from(other.doi_meta)
@@ -1733,8 +1798,19 @@ class _GroupConflictIndex:
                 self.pmid_by_val = other.pmid_by_val
                 self.pmid_meta = other.pmid_meta
                 self.pmid_ev = other.pmid_ev
+                self.pmid_bitset = other.pmid_bitset
             else:
                 assert self.pmid_meta is not None
+                if self.pmid_bitset is not None:
+                    if other.pmid_bitset is not None:
+                        self.pmid_bitset.merge_from(other.pmid_bitset)
+                    elif dataset is not None:
+                        for pm, pids in other.pmid_by_val.items():
+                            for pid in pids:
+                                p = dataset.papers[pid]
+                                self.pmid_bitset.add_paper(pid, p, pm, _exact_evidence_keys(p), _long_abstract_words(p))
+                    else:
+                        self.pmid_bitset = None
                 for pm, pids in other.pmid_by_val.items():
                     self.pmid_by_val.setdefault(pm, []).extend(pids)
                 self.pmid_meta.merge_from(other.pmid_meta)
@@ -1744,16 +1820,33 @@ class _GroupConflictIndex:
             if self.headers_by_title is None:
                 self.headers_by_title = other.headers_by_title
                 self.header_ev = other.header_ev
+                self.header_bitsets = other.header_bitsets
             else:
                 assert self.header_ev is not None and other.header_ev is not None
                 for title, by_hash in other.headers_by_title.items():
                     is_new_hdr = title not in self.headers_by_title
-                    dest = self.headers_by_title.setdefault(title, {})
-                    for h, pids in by_hash.items():
-                        dest.setdefault(h, []).extend(pids)
                     if is_new_hdr:
+                        self.headers_by_title[title] = by_hash
                         self.header_ev[title] = other.header_ev.get(title)
+                        if other.header_bitsets is not None and title in other.header_bitsets:
+                            if self.header_bitsets is None:
+                                self.header_bitsets = {}
+                            self.header_bitsets[title] = other.header_bitsets[title]
                     else:
+                        if self.header_bitsets is not None and title in self.header_bitsets:
+                            dest_hidx = self.header_bitsets[title]
+                            if other.header_bitsets is not None and title in other.header_bitsets:
+                                dest_hidx.merge_from(other.header_bitsets[title])
+                            elif dataset is not None:
+                                for h, pids in by_hash.items():
+                                    for pid in pids:
+                                        p = dataset.papers[pid]
+                                        dest_hidx.add_paper(pid, p, h, _exact_evidence_keys(p), _long_abstract_words(p))
+                            else:
+                                del self.header_bitsets[title]
+                        dest = self.headers_by_title[title]
+                        for h, pids in by_hash.items():
+                            dest.setdefault(h, []).extend(pids)
                         cur_hev = self.header_ev[title]
                         if cur_hev is not None and not cur_hev.merge_from(other.header_ev.get(title)):
                             self.header_ev[title] = None
@@ -1778,8 +1871,19 @@ class _GroupConflictIndex:
             if self.boiler_by_pdf is None:
                 self.boiler_by_pdf = other.boiler_by_pdf
                 self.boiler_all = other.boiler_all
+                self.boiler_bitset = other.boiler_bitset
             else:
                 assert self.boiler_all is not None
+                if self.boiler_bitset is not None:
+                    if other.boiler_bitset is not None:
+                        self.boiler_bitset.merge_from(other.boiler_bitset)
+                    elif dataset is not None:
+                        for bucket in other.boiler_by_pdf.values():
+                            for pid in bucket.pids:
+                                p = dataset.papers[pid]
+                                self.boiler_bitset.add_paper(pid, p, _exact_evidence_keys(p), _long_abstract_words(p))
+                    else:
+                        self.boiler_bitset = None
                 self.boiler_all.merge_from(other.boiler_all, track_pids=False)
                 for pdf_key, bucket in other.boiler_by_pdf.items():
                     dest_bucket = self.boiler_by_pdf.get(pdf_key)
@@ -1805,14 +1909,17 @@ class _GroupConflictIndex:
         ev_keys: FrozenSet[Tuple[str, str]] = frozenset()
         abs_words: Optional[FrozenSet[str]] = None
 
-        def _exempt_by(bev: Optional[_BucketEvidence]) -> bool:
+        def _ensure_ev() -> None:
             nonlocal ev_computed, ev_keys, abs_words
-            if bev is None:
-                return False
             if not ev_computed:
                 ev_keys = _exact_evidence_keys(paper)
                 abs_words = _long_abstract_words(paper)
                 ev_computed = True
+
+        def _exempt_by(bev: Optional[_BucketEvidence]) -> bool:
+            if bev is None:
+                return False
+            _ensure_ev()
             return bev.exempts_paper(ev_keys, abs_words)
 
         if _exempt_by(self.group_ev):
@@ -1846,29 +1953,27 @@ class _GroupConflictIndex:
                         or (self.strict_pub_keys is not None and key in self.strict_pub_keys)
                     )
                 ):
-                    assert self.pub_exempt is not None
                     by_sid = self.pub_by_key[key]
                     if len(by_sid) > 1 or sid not in by_sid:
-                        pub_cover = self.pub_exempt.get(key)
-                        if pub_cover is not None and all(
-                            g.only_sid == sid
-                            or (g.reprint is not None and g.reprint.exempts_paper(paper))
-                            or _exempt_by(g.ev)
-                            for g in pub_cover
-                        ):
-                            pass
-                        else:
-                            sid_evs = self.pub_sid_ev.get(key) if self.pub_sid_ev is not None else None
-                            for other_sid, pids in by_sid.items():
-                                if other_sid != sid:
-                                    scov = sid_evs.get(other_sid) if sid_evs is not None else None
-                                    if scov is not None and all(
-                                        (g.reprint is not None and g.reprint.exempts_paper(paper)) or _exempt_by(g.ev)
-                                        for g in scov
-                                    ):
-                                        continue
-                                    if _has_hit(pids):
+                        pev = self.pub_ev.get(key) if self.pub_ev is not None else None
+                        if not _exempt_by(pev):
+                            if len(by_sid) == 1:
+                                only_pids = next(iter(by_sid.values()))
+                                if len(only_pids) == 1:
+                                    if _has_hit(only_pids):
                                         return True
+                                else:
+                                    _ensure_ev()
+                                    pidx = self._get_pub_bitset(key, dataset)
+                                    unc = pidx.uncovered_mask(paper, sid, ev_keys, abs_words)
+                                    if unc and _mask_has_hit(unc, pidx.pids, pid, dataset, require, seed_pid):
+                                        return True
+                            else:
+                                _ensure_ev()
+                                pidx = self._get_pub_bitset(key, dataset)
+                                unc = pidx.uncovered_mask(paper, sid, ev_keys, abs_words)
+                                if unc and _mask_has_hit(unc, pidx.pids, pid, dataset, require, seed_pid):
+                                    return True
 
         dsuf = _doi_suffix(paper)
         if (
@@ -1879,8 +1984,14 @@ class _GroupConflictIndex:
             and self.doi_meta.can_corroborate_paper(paper)
             and not _exempt_by(self.doi_ev)
         ):
-            for other_suf, pids in self.doi_by_suffix.items():
-                if other_suf != dsuf and _has_hit(pids):
+            if len(self.doi_by_suffix) == 1 and len(next(iter(self.doi_by_suffix.values()))) == 1:
+                if _has_hit(next(iter(self.doi_by_suffix.values()))):
+                    return True
+            else:
+                _ensure_ev()
+                didx = self._get_doi_bitset(dataset)
+                unc = didx.uncovered_disagrees_mask(paper, dsuf, ev_keys, abs_words)
+                if unc and _mask_has_hit(unc, didx.pids, pid, dataset, require, seed_pid):
                     return True
 
         if (
@@ -1891,15 +2002,31 @@ class _GroupConflictIndex:
             and self.pmid_meta.can_corroborate_paper(paper)
             and not _exempt_by(self.pmid_ev)
         ):
-            for other_pm, pids in self.pmid_by_val.items():
-                if other_pm != paper.pmid and _has_hit(pids):
+            if len(self.pmid_by_val) == 1 and len(next(iter(self.pmid_by_val.values()))) == 1:
+                if _has_hit(next(iter(self.pmid_by_val.values()))):
+                    return True
+            else:
+                _ensure_ev()
+                midx = self._get_pmid_bitset(dataset)
+                unc = midx.uncovered_disagrees_mask(paper, paper.pmid, ev_keys, abs_words)
+                if unc and _mask_has_hit(unc, midx.pids, pid, dataset, require, seed_pid):
                     return True
 
         if self.headers_by_title and pid in dataset.running_headers and paper.title and paper.pdf_hash:
             by_hash = self.headers_by_title.get(paper.title)
-            if by_hash and not _exempt_by(self.header_ev.get(paper.title) if self.header_ev else None):
-                for other_hash, pids in by_hash.items():
-                    if other_hash != paper.pdf_hash and _has_hit(pids):
+            if (
+                by_hash
+                and (len(by_hash) > 1 or paper.pdf_hash not in by_hash)
+                and not _exempt_by(self.header_ev.get(paper.title) if self.header_ev else None)
+            ):
+                if len(by_hash) == 1 and len(next(iter(by_hash.values()))) == 1:
+                    if _has_hit(next(iter(by_hash.values()))):
+                        return True
+                else:
+                    _ensure_ev()
+                    hidx = self._get_header_bitset(paper.title, dataset)
+                    unc = hidx.uncovered_disagrees_mask(paper, paper.pdf_hash, ev_keys, abs_words)
+                    if unc and _mask_has_hit(unc, hidx.pids, pid, dataset, require, seed_pid):
                         return True
 
         if (
@@ -1909,24 +2036,17 @@ class _GroupConflictIndex:
             and self.boiler_all.can_conflict_with_paper(paper)
             and not _exempt_by(self.boiler_all.ev)
         ):
-            if not ev_computed:
-                ev_keys = _exact_evidence_keys(paper)
-                abs_words = _long_abstract_words(paper)
-                ev_computed = True
-            if not self.boiler_all.sigs_exempt_paper(paper, ev_keys, abs_words):
-                my_pdf = (
-                    paper.pdf_hash if paper.pdf_hash and paper.pdf_hash not in dataset.multi_doi_pdf_hashes else None
-                )
-                for other_pdf, bucket in self.boiler_by_pdf.items():
-                    if my_pdf is not None and other_pdf == my_pdf:
-                        continue
-                    if (
-                        bucket.can_conflict_with_paper(paper)
-                        and not _exempt_by(bucket.ev)
-                        and not bucket.sigs_exempt_paper(paper, ev_keys, abs_words)
-                        and _has_hit(bucket.pids)
-                    ):
-                        return True
+            my_pdf = paper.pdf_hash if paper.pdf_hash and paper.pdf_hash not in dataset.multi_doi_pdf_hashes else None
+            if self.boiler_all.count == 1:
+                only_pdf, only_bucket = next(iter(self.boiler_by_pdf.items()))
+                if (my_pdf is None or only_pdf != my_pdf) and _has_hit(only_bucket.pids):
+                    return True
+            else:
+                _ensure_ev()
+                bidx = self._get_boiler_bitset(dataset)
+                unc = bidx.uncovered_disagrees_mask(paper, my_pdf, ev_keys, abs_words)
+                if unc and _mask_has_hit(unc, bidx.pids, pid, dataset, require, seed_pid):
+                    return True
 
         return False
 
@@ -1940,6 +2060,8 @@ class _GroupConflictIndex:
             return b.conflicts_with_paper(a.single_pid, dataset, ignore_cluster_seeds=ignore_cluster_seeds)
         if a.group_ev is not None and a.group_ev.exempts_bucket(b.group_ev):
             return False
+
+        require = {} if ignore_cluster_seeds else dataset.cluster_seeds_require
 
         def _lists_conflict(list_a: List[str], list_b: List[str]) -> bool:
             return _cross_lists_conflict(list_a, list_b, dataset, ignore_cluster_seeds=ignore_cluster_seeds)
@@ -1958,62 +2080,27 @@ class _GroupConflictIndex:
             return True
 
         if a.pub_by_key and b.pub_by_key and (a.strict_pub_keys or b.strict_pub_keys):
-            assert a.pub_exempt is not None and b.pub_exempt is not None
             for key in a.pub_by_key.keys() & b.pub_by_key.keys():
                 if (a.strict_pub_keys and key in a.strict_pub_keys) or (b.strict_pub_keys and key in b.strict_pub_keys):
                     by_a, by_b = a.pub_by_key[key], b.pub_by_key[key]
                     if len(by_a) > 1 or len(by_b) > 1 or by_a.keys() != by_b.keys():
-                        cov_a = a.pub_exempt.get(key)
-                        cov_b = b.pub_exempt.get(key)
-                        if (
-                            cov_a
-                            and cov_b
-                            and all(
-                                (ga.only_sid is not None and ga.only_sid == gb.only_sid) or ga.exempts_group(gb)
-                                for ga in cov_a
-                                for gb in cov_b
-                            )
-                        ):
+                        eva = a.pub_ev.get(key) if a.pub_ev is not None else None
+                        evb = b.pub_ev.get(key) if b.pub_ev is not None else None
+                        if eva is not None and eva.exempts_bucket(evb):
                             continue
-                        sev_a = a.pub_sid_ev.get(key) if a.pub_sid_ev is not None else None
-                        sev_b = b.pub_sid_ev.get(key) if b.pub_sid_ev is not None else None
-                        for sid_a, pids_a in by_a.items():
-                            sca = (
-                                sev_a.get(sid_a)
-                                if (sev_a is not None and sid_a in sev_a)
-                                else (cov_a if len(by_a) == 1 else None)
-                            )
-                            for sid_b, pids_b in by_b.items():
-                                if sid_a == sid_b:
-                                    continue
-                                scb = (
-                                    sev_b.get(sid_b)
-                                    if (sev_b is not None and sid_b in sev_b)
-                                    else (cov_b if len(by_b) == 1 else None)
+                        na = sum(len(ps) for ps in by_a.values())
+                        nb = sum(len(ps) for ps in by_b.values())
+                        small_by, big_grp = (by_a, b) if na <= nb else (by_b, a)
+                        big_pidx = big_grp._get_pub_bitset(key, dataset)
+                        for sid_s, pids_s in small_by.items():
+                            for pid_s in pids_s:
+                                ps = dataset.papers[pid_s]
+                                unc = big_pidx.uncovered_mask(
+                                    ps, sid_s, _exact_evidence_keys(ps), _long_abstract_words(ps)
                                 )
-                                if sca and scb and all(ga.exempts_group(gb) for ga in sca for gb in scb):
-                                    continue
-                                if len(pids_a) == 1 and scb:
-                                    pa = dataset.papers[pids_a[0]]
-                                    ek_a = _exact_evidence_keys(pa)
-                                    aw_a = _long_abstract_words(pa)
-                                    if all(
-                                        (g.reprint is not None and g.reprint.exempts_paper(pa))
-                                        or (g.ev is not None and g.ev.exempts_paper(ek_a, aw_a))
-                                        for g in scb
-                                    ):
-                                        continue
-                                elif len(pids_b) == 1 and sca:
-                                    pb = dataset.papers[pids_b[0]]
-                                    ek_b = _exact_evidence_keys(pb)
-                                    aw_b = _long_abstract_words(pb)
-                                    if all(
-                                        (g.reprint is not None and g.reprint.exempts_paper(pb))
-                                        or (g.ev is not None and g.ev.exempts_paper(ek_b, aw_b))
-                                        for g in sca
-                                    ):
-                                        continue
-                                if _lists_conflict(pids_a, pids_b):
+                                if unc and _mask_has_hit(
+                                    unc, big_pidx.pids, pid_s, dataset, require, require.get(pid_s)
+                                ):
                                     return True
 
         if (
@@ -2027,10 +2114,18 @@ class _GroupConflictIndex:
             and a.doi_meta.can_corroborate_meta(b.doi_meta)
             and not (a.doi_ev is not None and a.doi_ev.exempts_bucket(b.doi_ev))
         ):
-            list_a = [pid for pids in a.doi_by_suffix.values() for pid in pids]
-            list_b = [pid for pids in b.doi_by_suffix.values() for pid in pids]
-            if _lists_conflict(list_a, list_b):
-                return True
+            na = sum(len(ps) for ps in a.doi_by_suffix.values())
+            nb = sum(len(ps) for ps in b.doi_by_suffix.values())
+            small_by, big_grp = (a.doi_by_suffix, b) if na <= nb else (b.doi_by_suffix, a)
+            big_didx = big_grp._get_doi_bitset(dataset)
+            for suf_s, pids_s in small_by.items():
+                for pid_s in pids_s:
+                    ps = dataset.papers[pid_s]
+                    unc = big_didx.uncovered_disagrees_mask(
+                        ps, suf_s, _exact_evidence_keys(ps), _long_abstract_words(ps)
+                    )
+                    if unc and _mask_has_hit(unc, big_didx.pids, pid_s, dataset, require, require.get(pid_s)):
+                        return True
 
         if (
             a.pmid_by_val
@@ -2041,10 +2136,18 @@ class _GroupConflictIndex:
             and a.pmid_meta.can_corroborate_meta(b.pmid_meta)
             and not (a.pmid_ev is not None and a.pmid_ev.exempts_bucket(b.pmid_ev))
         ):
-            list_a = [pid for pids in a.pmid_by_val.values() for pid in pids]
-            list_b = [pid for pids in b.pmid_by_val.values() for pid in pids]
-            if _lists_conflict(list_a, list_b):
-                return True
+            na = sum(len(ps) for ps in a.pmid_by_val.values())
+            nb = sum(len(ps) for ps in b.pmid_by_val.values())
+            small_by, big_grp = (a.pmid_by_val, b) if na <= nb else (b.pmid_by_val, a)
+            big_midx = big_grp._get_pmid_bitset(dataset)
+            for pm_s, pids_s in small_by.items():
+                for pid_s in pids_s:
+                    ps = dataset.papers[pid_s]
+                    unc = big_midx.uncovered_disagrees_mask(
+                        ps, pm_s, _exact_evidence_keys(ps), _long_abstract_words(ps)
+                    )
+                    if unc and _mask_has_hit(unc, big_midx.pids, pid_s, dataset, require, require.get(pid_s)):
+                        return True
 
         if a.headers_by_title and b.headers_by_title:
             for title in a.headers_by_title.keys() & b.headers_by_title.keys():
@@ -2054,10 +2157,18 @@ class _GroupConflictIndex:
                     continue
                 ha, hb = a.headers_by_title[title], b.headers_by_title[title]
                 if len(ha) > 1 or len(hb) > 1 or ha.keys() != hb.keys():
-                    list_a = [pid for pids in ha.values() for pid in pids]
-                    list_b = [pid for pids in hb.values() for pid in pids]
-                    if _lists_conflict(list_a, list_b):
-                        return True
+                    na = sum(len(ps) for ps in ha.values())
+                    nb = sum(len(ps) for ps in hb.values())
+                    small_by, big_grp = (ha, b) if na <= nb else (hb, a)
+                    big_hidx = big_grp._get_header_bitset(title, dataset)
+                    for h_s, pids_s in small_by.items():
+                        for pid_s in pids_s:
+                            ps = dataset.papers[pid_s]
+                            unc = big_hidx.uncovered_disagrees_mask(
+                                ps, h_s, _exact_evidence_keys(ps), _long_abstract_words(ps)
+                            )
+                            if unc and _mask_has_hit(unc, big_hidx.pids, pid_s, dataset, require, require.get(pid_s)):
+                                return True
 
         if (
             a.boiler_by_pdf
@@ -2066,18 +2177,18 @@ class _GroupConflictIndex:
             and b.boiler_all is not None
             and a.boiler_all.can_conflict_with_bucket(b.boiler_all)
             and not (a.boiler_all.ev is not None and a.boiler_all.ev.exempts_bucket(b.boiler_all.ev))
-            and not a.boiler_all.sigs_exempt_bucket(b.boiler_all)
         ):
-            for pdf_a, bucket_a in a.boiler_by_pdf.items():
-                for pdf_b, bucket_b in b.boiler_by_pdf.items():
-                    if pdf_a is not None and pdf_a == pdf_b:
-                        continue
-                    if (
-                        bucket_a.can_conflict_with_bucket(bucket_b)
-                        and not (bucket_a.ev is not None and bucket_a.ev.exempts_bucket(bucket_b.ev))
-                        and not bucket_a.sigs_exempt_bucket(bucket_b)
-                        and _lists_conflict(bucket_a.pids, bucket_b.pids)
-                    ):
+            small_by, big_grp = (
+                (a.boiler_by_pdf, b) if a.boiler_all.count <= b.boiler_all.count else (b.boiler_by_pdf, a)
+            )
+            big_bidx = big_grp._get_boiler_bitset(dataset)
+            for pdf_s, bucket_s in small_by.items():
+                for pid_s in bucket_s.pids:
+                    ps = dataset.papers[pid_s]
+                    unc = big_bidx.uncovered_disagrees_mask(
+                        ps, pdf_s, _exact_evidence_keys(ps), _long_abstract_words(ps)
+                    )
+                    if unc and _mask_has_hit(unc, big_bidx.pids, pid_s, dataset, require, require.get(pid_s)):
                         return True
 
         return False
@@ -2523,10 +2634,10 @@ def _join_clusters_by_ids(
             merged_idx = group_indices.pop(merged)
             # Small-to-large merge keeps total index work O(N log N) while preserving cluster IDs.
             if kept_idx.size < merged_idx.size:
-                merged_idx.merge_from(kept_idx)
+                merged_idx.merge_from(kept_idx, dataset)
                 group_indices[kept] = merged_idx
             else:
-                kept_idx.merge_from(merged_idx)
+                kept_idx.merge_from(merged_idx, dataset)
         if merged in seeded:
             seeded[kept].extend(seeded.pop(merged))
         if merged in require_seeds:
