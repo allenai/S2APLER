@@ -140,7 +140,8 @@ class _BoilerplateBucket:
         "count",
         "pids",
         "surnames",
-        "missing_surname",
+        "pdf_surnames",
+        "pdf_missing_surname",
         "min_year",
         "max_year",
         "doi_sufs",
@@ -153,7 +154,8 @@ class _BoilerplateBucket:
         self.count: int = 0
         self.pids: List[str] = []
         self.surnames: Set[str] = set()
-        self.missing_surname: bool = False
+        self.pdf_surnames: Set[str] = set()
+        self.pdf_missing_surname: bool = False
         self.min_year: int = 0
         self.max_year: int = 0
         self.doi_sufs: Set[str] = set()
@@ -188,8 +190,6 @@ class _BoilerplateBucket:
         surname = _surname(paper)
         if surname:
             self.surnames.add(surname)
-        else:
-            self.missing_surname = True
         yr = _year(paper)
         if yr:
             if not self.max_year:
@@ -207,6 +207,10 @@ class _BoilerplateBucket:
             self.pmids.add(paper.pmid)
         if paper.pdf_hash:
             self.pdfs.add(paper.pdf_hash)
+            if surname:
+                self.pdf_surnames.add(surname)
+            else:
+                self.pdf_missing_surname = True
 
     def merge_from(self, other: "_BoilerplateBucket", *, track_pids: bool = True) -> None:
         if self.count == 0:
@@ -217,7 +221,8 @@ class _BoilerplateBucket:
         if track_pids:
             self.pids.extend(other.pids)
         self.surnames |= other.surnames
-        self.missing_surname = self.missing_surname or other.missing_surname
+        self.pdf_surnames |= other.pdf_surnames
+        self.pdf_missing_surname = self.pdf_missing_surname or other.pdf_missing_surname
         if other.max_year:
             if not self.max_year:
                 self.min_year = other.min_year
@@ -244,7 +249,12 @@ class _BoilerplateBucket:
         if paper.pmid and self.pmids and (len(self.pmids) > 1 or paper.pmid not in self.pmids):
             return True
         if paper.pdf_hash and self.pdfs and (len(self.pdfs) > 1 or paper.pdf_hash not in self.pdfs):
-            if not (surname and not self.missing_surname and len(self.surnames) == 1 and surname in self.surnames):
+            if not (
+                surname
+                and not self.pdf_missing_surname
+                and len(self.pdf_surnames) == 1
+                and surname in self.pdf_surnames
+            ):
                 return True
         return False
 
@@ -270,13 +280,13 @@ class _BoilerplateBucket:
         if self.pmids and other.pmids and (len(self.pmids) > 1 or len(other.pmids) > 1 or self.pmids != other.pmids):
             return True
         if self.pdfs and other.pdfs and (len(self.pdfs) > 1 or len(other.pdfs) > 1 or self.pdfs != other.pdfs):
-            same_all_surname = (
-                not self.missing_surname
-                and not other.missing_surname
-                and len(self.surnames) == 1
-                and self.surnames == other.surnames
+            same_all_pdf_surname = (
+                not self.pdf_missing_surname
+                and not other.pdf_missing_surname
+                and len(self.pdf_surnames) == 1
+                and self.pdf_surnames == other.pdf_surnames
             )
-            if not same_all_surname:
+            if not same_all_pdf_surname:
                 return True
         return False
 
@@ -2759,7 +2769,9 @@ def _cluster_conflict_mask(
 
     if partial_supervision:
         pid_to_local = {pid: idx for idx, pid in enumerate(member_pids)}
-        for pid_a, pid_b in partial_supervision:
+        for (pid_a, pid_b), dist_val in partial_supervision.items():
+            if dist_val != 0:
+                continue
             ia = pid_to_local.get(pid_a)
             ib = pid_to_local.get(pid_b)
             if ia is not None and ib is not None and ia != ib:
@@ -2863,6 +2875,17 @@ def _augmented_cluster_conflict_mask(
         uri_sets = [set(p.source_uris) if p.source_uris else set() for p in prep.member_papers]
 
     conflict_mask = _eval_titled_triangle(prep, m, uri_sets)
+    # Direct titled-titled partial supervision overrides direct heuristic conflicts on that pair,
+    # but must NOT erase conflicts projected from an unsupervised null-title companion below.
+    if partial_supervision and conflict_mask is not None:
+        pid_to_local = {pid: idx for idx, pid in enumerate(member_pids)}
+        for pid_a, pid_b in partial_supervision:
+            ia = pid_to_local.get(pid_a)
+            ib = pid_to_local.get(pid_b)
+            if ia is not None and ib is not None and ia != ib:
+                if ia > ib:
+                    ia, ib = ib, ia
+                conflict_mask[ia * m - ia * (ia + 1) // 2 + (ib - ia - 1)] = False
     total_pairs = m * (m - 1) // 2
 
     def _uri_ev_for(i_arr: np.ndarray, j_arr: np.ndarray) -> Optional[np.ndarray]:
@@ -2974,7 +2997,9 @@ def _augmented_cluster_conflict_mask(
                     conflict_mask[offs] = False
     if partial_supervision:
         pid_to_local = {pid: idx for idx, pid in enumerate(member_pids)}
-        for pid_a, pid_b in partial_supervision:
+        for (pid_a, pid_b), dist_val in partial_supervision.items():
+            if dist_val != 0:
+                continue
             ia = pid_to_local.get(pid_a)
             ib = pid_to_local.get(pid_b)
             if ia is not None and ib is not None and ia != ib:
@@ -3379,7 +3404,7 @@ def _refine_conflicting_clusters(
                                 propagated_mask[offs] = False
                 if cluster_ps:
                     for (pid_a, pid_b), dist_val in cluster_ps.items():
-                        if dist_val >= LARGE_DISTANCE:
+                        if dist_val != 0:
                             continue
                         ia = pid_to_local.get(pid_a)
                         ib = pid_to_local.get(pid_b)

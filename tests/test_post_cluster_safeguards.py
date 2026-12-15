@@ -2860,3 +2860,51 @@ class TestReviewRegressionFixes:
         )
         out_split = clusterer.predict_incremental(["0", "1", "2"], ds_split)
         assert {frozenset(v) for v in out_split.values()} == {frozenset({"0", "1"}), frozenset({"2"})}
+
+    def test_soft_partial_supervision_does_not_erase_projected_null_companion_conflict(self):
+        # Astra round-22 #1: non-zero partial_supervision on (a, b) must not clear a projected
+        # publisher conflict between a's required null-title companion n and b.
+        clusterer = Clusterer(FeaturizationInfo(), _ConstantClassifier(0.1), n_jobs=1)
+        clusterer.set_params({"eps": 0.5})
+        for label, n_title, ps in (
+            ("no_ps", None, {}),
+            ("soft_ps_null_n", None, {("a", "b"): 0.1}),
+            ("soft_ps_titled_n", "Some Title", {("a", "b"): 0.1}),
+        ):
+            papers = {
+                "a": _paper(title="Some Title", source="Grobid"),
+                "n": _paper(title=n_title, source="Springer", source_id="s1"),
+                "b": _paper(title="Some Title", source="Springer", source_id="s2"),
+            }
+            ds = PDData(papers, name=f"proj_soft_ps_{label}", mode="inference", cluster_seeds={"a": {"n": "require"}})
+            out, _ = clusterer.predict({"b": ["a", "n", "b"]}, ds, partial_supervision=ps)
+            assert {frozenset(v) for v in out.values()} == {frozenset({"a", "n"}), frozenset({"b"})}
+
+    def test_incomplete_boilerplate_seed_without_pdf_keeps_incremental_screening_linear(self):
+        # Astra round-22 #2: a boilerplate seed without authors or PDF must not set pdf_missing_surname
+        # and defeat boiler_all's O(1) distinct-PDF exemption (~7.3s at n=4,000 before fix).
+        import time
+
+        n = 4000
+        papers = {"0": _paper(title="Book Reviews", authors=[])}
+        for i in range(1, n):
+            papers[str(i)] = _paper(title="Book Reviews", authors=[("A", "Smith")], year=2020, pdf_hash=f"pdf_{i}")
+        ds = PDData(papers, name="inc_boiler_incomplete_seed", mode="inference", cluster_seeds={"0": {"1": "require"}})
+        clusterer = Clusterer(FeaturizationInfo(), _ConstantClassifier(0.1), n_jobs=1)
+        clusterer.set_params({"eps": 0.5})
+        t0 = time.perf_counter()
+        out = clusterer.predict_incremental(list(ds.papers), ds)
+        dt = time.perf_counter() - t0
+        assert len(out) == 1 and len(next(iter(out.values()))) == n
+        assert dt < 1.5, f"incremental boilerplate screening with incomplete seed took {dt:.2f}s"
+
+        papers_with_pdf = {
+            "0": _paper(title="Book Reviews", authors=[], pdf_hash="pdf_0"),
+            "1": _paper(title="Book Reviews", authors=[("A", "Smith")], year=2020, pdf_hash="pdf_1"),
+            "2": _paper(title="Book Reviews", authors=[("A", "Smith")], year=2020, pdf_hash="pdf_2"),
+        }
+        ds_pdf = PDData(
+            papers_with_pdf, name="inc_boiler_pdf_no_author", mode="inference", cluster_seeds={"0": {"1": "require"}}
+        )
+        out_pdf = clusterer.predict_incremental(["0", "1", "2"], ds_pdf)
+        assert {frozenset(v) for v in out_pdf.values()} == {frozenset({"0", "1"}), frozenset({"2"})}
