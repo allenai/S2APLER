@@ -136,11 +136,12 @@ def load_clusterer(path: Union[str, os.PathLike[str]]) -> "Clusterer":
 class _BoilerplateBucket:
     """Summary stats for boilerplate-titled records sharing a non-container PDF key (or None)."""
 
-    __slots__ = ("pids", "surnames", "min_year", "max_year", "doi_sufs", "pmids", "pdfs")
+    __slots__ = ("pids", "surnames", "missing_surname", "min_year", "max_year", "doi_sufs", "pmids", "pdfs")
 
     def __init__(self) -> None:
         self.pids: List[str] = []
         self.surnames: Set[str] = set()
+        self.missing_surname: bool = False
         self.min_year: int = 0
         self.max_year: int = 0
         self.doi_sufs: Set[str] = set()
@@ -152,6 +153,8 @@ class _BoilerplateBucket:
         surname = _surname(paper)
         if surname:
             self.surnames.add(surname)
+        else:
+            self.missing_surname = True
         yr = _year(paper)
         if yr:
             if not self.max_year:
@@ -173,6 +176,7 @@ class _BoilerplateBucket:
     def merge_from(self, other: "_BoilerplateBucket") -> None:
         self.pids.extend(other.pids)
         self.surnames |= other.surnames
+        self.missing_surname = self.missing_surname or other.missing_surname
         if other.max_year:
             if not self.max_year:
                 self.min_year = other.min_year
@@ -199,7 +203,8 @@ class _BoilerplateBucket:
         if paper.pmid and self.pmids and (len(self.pmids) > 1 or paper.pmid not in self.pmids):
             return True
         if paper.pdf_hash and self.pdfs and (len(self.pdfs) > 1 or paper.pdf_hash not in self.pdfs):
-            return True
+            if not (surname and not self.missing_surname and len(self.surnames) == 1 and surname in self.surnames):
+                return True
         return False
 
     def can_conflict_with_bucket(self, other: "_BoilerplateBucket") -> bool:
@@ -224,7 +229,14 @@ class _BoilerplateBucket:
         if self.pmids and other.pmids and (len(self.pmids) > 1 or len(other.pmids) > 1 or self.pmids != other.pmids):
             return True
         if self.pdfs and other.pdfs and (len(self.pdfs) > 1 or len(other.pdfs) > 1 or self.pdfs != other.pdfs):
-            return True
+            same_all_surname = (
+                not self.missing_surname
+                and not other.missing_surname
+                and len(self.surnames) == 1
+                and self.surnames == other.surnames
+            )
+            if not same_all_surname:
+                return True
         return False
 
 
@@ -308,19 +320,118 @@ def _exact_evidence_keys(paper: Paper) -> Set[Tuple[str, str]]:
     return keys
 
 
-def _pub_exempt_keys(paper: Paper, base_evidence: Optional[Set[Tuple[str, str]]] = None) -> Set[Tuple[str, str]]:
-    """Exact keys guaranteeing _publisher_conflict(p1, p2) is False on overlap."""
-    keys = set(base_evidence) if base_evidence is not None else _exact_evidence_keys(paper)
-    if paper.title:
+def _long_abstract_words(paper: Paper) -> Optional[Set[str]]:
+    ab = paper.abstract_ngram_text
+    if not ab or len(ab) < 200:
+        return None
+    words = set(ab.split())
+    return words if len(words) >= 25 else None
+
+
+class _AbsWordsSummary:
+    """Sound O(|W|) lower bound on pairwise long-abstract Jaccard >= 0.85 across a group."""
+
+    __slots__ = ("common_words", "max_len")
+
+    def __init__(self, words: Set[str]) -> None:
+        self.common_words: Set[str] = set(words)
+        self.max_len: int = len(words)
+
+    def add_words(self, words: Optional[Set[str]]) -> bool:
+        if words is None:
+            return False
+        self.common_words &= words
+        if len(words) > self.max_len:
+            self.max_len = len(words)
+        return len(self.common_words) >= 25
+
+    def merge_from(self, other: "_AbsWordsSummary") -> bool:
+        self.common_words &= other.common_words
+        if other.max_len > self.max_len:
+            self.max_len = other.max_len
+        return len(self.common_words) >= 25
+
+    def matches_words(self, words: Optional[Set[str]]) -> bool:
+        if words is None:
+            return False
+        overlap = len(words & self.common_words)
+        if overlap < 25:
+            return False
+        denom = len(words) + self.max_len - overlap
+        return denom > 0 and (overlap / denom) >= 0.85
+
+    def matches_summary(self, other: "_AbsWordsSummary") -> bool:
+        overlap = len(self.common_words & other.common_words)
+        if overlap < 25:
+            return False
+        denom = self.max_len + other.max_len - overlap
+        return denom > 0 and (overlap / denom) >= 0.85
+
+
+class _PubReprintSummary:
+    """Exact O(1) reprint-exemption summary (title, surname, valid year extrema) for one publisher bucket."""
+
+    __slots__ = ("title", "surname", "is_short", "min_year", "max_year")
+
+    def __init__(self, title: str, surname: str, is_short: bool, year: int) -> None:
+        self.title = title
+        self.surname = surname
+        self.is_short = is_short
+        self.min_year = year
+        self.max_year = year
+
+    @classmethod
+    def from_paper(cls, paper: Paper) -> Optional["_PubReprintSummary"]:
+        if not paper.title:
+            return None
         surname = _surname(paper)
-        if surname:
-            if not _short_title(paper):
-                keys.add(("reprint", f"{paper.title}\x00{surname}"))
+        if not surname:
+            return None
+        return cls(paper.title, surname, _short_title(paper), _year(paper))
+
+    def add_paper(self, paper: Paper) -> bool:
+        if paper.title != self.title or _surname(paper) != self.surname:
+            return False
+        yr = _year(paper)
+        if yr > 0:
+            if self.max_year == 0:
+                self.min_year = yr
+                self.max_year = yr
             else:
-                yr = _year(paper)
-                if yr > 0:
-                    keys.add(("reprint_yr", f"{paper.title}\x00{surname}\x00{yr}"))
-    return keys
+                if yr < self.min_year:
+                    self.min_year = yr
+                if yr > self.max_year:
+                    self.max_year = yr
+        return True
+
+    def merge_from(self, other: "_PubReprintSummary") -> bool:
+        if self.title != other.title or self.surname != other.surname:
+            return False
+        if other.max_year > 0:
+            if self.max_year == 0:
+                self.min_year = other.min_year
+                self.max_year = other.max_year
+            else:
+                if other.min_year < self.min_year:
+                    self.min_year = other.min_year
+                if other.max_year > self.max_year:
+                    self.max_year = other.max_year
+        return True
+
+    def exempts_paper(self, paper: Paper) -> bool:
+        if paper.title != self.title or _surname(paper) != self.surname:
+            return False
+        if not self.is_short or self.max_year == 0:
+            return True
+        yr = _year(paper)
+        return yr == 0 or (abs(yr - self.min_year) < 3 and abs(yr - self.max_year) < 3)
+
+    def exempts_summary(self, other: "_PubReprintSummary") -> bool:
+        if self.title != other.title or self.surname != other.surname:
+            return False
+        if not self.is_short or self.max_year == 0 or other.max_year == 0:
+            return True
+        return abs(self.min_year - other.max_year) < 3 and abs(self.max_year - other.min_year) < 3
 
 
 class _GroupConflictIndex:
@@ -331,9 +442,11 @@ class _GroupConflictIndex:
         "single_pid",
         "work_ids",
         "common_evidence",
+        "common_abs",
         "pub_by_key",
         "pub_sids",
         "pub_common_exempt",
+        "pub_reprint",
         "strict_pub_keys",
         "doi_by_suffix",
         "doi_meta",
@@ -350,9 +463,11 @@ class _GroupConflictIndex:
         self.single_pid: Optional[str] = None
         self.work_ids: Optional[Set[Tuple[str, str]]] = None
         self.common_evidence: Optional[Set[Tuple[str, str]]] = None
+        self.common_abs: Optional[_AbsWordsSummary] = None
         self.pub_by_key: Optional[Dict[str, List[str]]] = None
         self.pub_sids: Optional[Dict[str, Set[str]]] = None
         self.pub_common_exempt: Optional[Dict[str, Optional[Set[Tuple[str, str]]]]] = None
+        self.pub_reprint: Optional[Dict[str, Optional[_PubReprintSummary]]] = None
         self.strict_pub_keys: Optional[Set[str]] = None
         self.doi_by_suffix: Optional[Dict[str, List[str]]] = None
         self.doi_meta: Optional[_IdCorroborationMeta] = None
@@ -382,11 +497,18 @@ class _GroupConflictIndex:
             ev_keys = _exact_evidence_keys(paper)
             if ev_keys:
                 self.common_evidence = ev_keys
-        elif self.common_evidence is not None:
-            ev_keys = _exact_evidence_keys(paper)
-            self.common_evidence &= ev_keys
-            if not self.common_evidence:
-                self.common_evidence = None
+            abs_words = _long_abstract_words(paper)
+            if abs_words is not None:
+                self.common_abs = _AbsWordsSummary(abs_words)
+        else:
+            if self.common_evidence is not None:
+                ev_keys = _exact_evidence_keys(paper)
+                self.common_evidence &= ev_keys
+                if not self.common_evidence:
+                    self.common_evidence = None
+            if self.common_abs is not None:
+                if not self.common_abs.add_words(_long_abstract_words(paper)):
+                    self.common_abs = None
         if paper.doi or paper.pmid or paper.arxiv_id:
             if self.work_ids is None:
                 self.work_ids = set()
@@ -411,19 +533,28 @@ class _GroupConflictIndex:
                         self.pub_by_key = {}
                         self.pub_sids = {}
                         self.pub_common_exempt = {}
-                    assert self.pub_sids is not None and self.pub_common_exempt is not None
+                        self.pub_reprint = {}
+                    assert (
+                        self.pub_sids is not None
+                        and self.pub_common_exempt is not None
+                        and self.pub_reprint is not None
+                    )
                     is_new_pub = key not in self.pub_by_key
                     self.pub_by_key.setdefault(key, []).append(pid)
                     self.pub_sids.setdefault(key, set()).add(sid)
                     if is_new_pub:
-                        pkeys = _pub_exempt_keys(paper, ev_keys)
+                        pkeys = set(ev_keys) if ev_keys is not None else _exact_evidence_keys(paper)
                         self.pub_common_exempt[key] = pkeys if pkeys else None
+                        self.pub_reprint[key] = _PubReprintSummary.from_paper(paper)
                     else:
                         cur_ex = self.pub_common_exempt[key]
                         if cur_ex is not None:
-                            cur_ex &= _pub_exempt_keys(paper, ev_keys)
+                            cur_ex &= ev_keys if ev_keys is not None else _exact_evidence_keys(paper)
                             if not cur_ex:
                                 self.pub_common_exempt[key] = None
+                        cur_rep = self.pub_reprint[key]
+                        if cur_rep is not None and not cur_rep.add_paper(paper):
+                            self.pub_reprint[key] = None
                     if _is_strict_publisher(paper):
                         if self.strict_pub_keys is None:
                             self.strict_pub_keys = set()
@@ -461,13 +592,18 @@ class _GroupConflictIndex:
     def merge_from(self, other: "_GroupConflictIndex") -> None:
         if self.size == 0:
             self.common_evidence = set(other.common_evidence) if other.common_evidence else None
-        elif self.common_evidence is not None:
-            if other.common_evidence is not None:
-                self.common_evidence &= other.common_evidence
-                if not self.common_evidence:
+            self.common_abs = other.common_abs
+        else:
+            if self.common_evidence is not None:
+                if other.common_evidence is not None:
+                    self.common_evidence &= other.common_evidence
+                    if not self.common_evidence:
+                        self.common_evidence = None
+                else:
                     self.common_evidence = None
-            else:
-                self.common_evidence = None
+            if self.common_abs is not None:
+                if other.common_abs is None or not self.common_abs.merge_from(other.common_abs):
+                    self.common_abs = None
         self.size += other.size
         self.single_pid = None
         if other.work_ids:
@@ -480,17 +616,21 @@ class _GroupConflictIndex:
                 self.pub_by_key = other.pub_by_key
                 self.pub_sids = other.pub_sids
                 self.pub_common_exempt = other.pub_common_exempt
+                self.pub_reprint = other.pub_reprint
             else:
                 assert (
                     self.pub_sids is not None
                     and other.pub_sids is not None
                     and self.pub_common_exempt is not None
                     and other.pub_common_exempt is not None
+                    and self.pub_reprint is not None
+                    and other.pub_reprint is not None
                 )
                 for key, pids in other.pub_by_key.items():
                     if key not in self.pub_by_key:
                         self.pub_by_key[key] = pids
                         self.pub_common_exempt[key] = other.pub_common_exempt.get(key)
+                        self.pub_reprint[key] = other.pub_reprint.get(key)
                     else:
                         self.pub_by_key[key].extend(pids)
                         cur_ex = self.pub_common_exempt[key]
@@ -502,6 +642,11 @@ class _GroupConflictIndex:
                                     self.pub_common_exempt[key] = None
                             else:
                                 self.pub_common_exempt[key] = None
+                        cur_rep = self.pub_reprint[key]
+                        oth_rep = other.pub_reprint.get(key)
+                        if cur_rep is not None:
+                            if oth_rep is None or not cur_rep.merge_from(oth_rep):
+                                self.pub_reprint[key] = None
                 for key, sids in other.pub_sids.items():
                     self.pub_sids.setdefault(key, set()).update(sids)
         if other.strict_pub_keys:
@@ -576,6 +721,8 @@ class _GroupConflictIndex:
             ev_keys = _exact_evidence_keys(paper)
             if not self.common_evidence.isdisjoint(ev_keys):
                 return False
+        if self.common_abs is not None and self.common_abs.matches_words(_long_abstract_words(paper)):
+            return False
         require = {} if ignore_cluster_seeds else dataset.cluster_seeds_require
         seed_pid = require.get(pid)
 
@@ -605,11 +752,20 @@ class _GroupConflictIndex:
                         or (self.strict_pub_keys is not None and key in self.strict_pub_keys)
                     )
                 ):
-                    assert self.pub_sids is not None and self.pub_common_exempt is not None
+                    assert (
+                        self.pub_sids is not None
+                        and self.pub_common_exempt is not None
+                        and self.pub_reprint is not None
+                    )
                     sids = self.pub_sids[key]
                     if len(sids) > 1 or sid not in sids:
                         pub_ex = self.pub_common_exempt.get(key)
-                        if pub_ex is not None and not pub_ex.isdisjoint(_pub_exempt_keys(paper, ev_keys)):
+                        pub_rep = self.pub_reprint.get(key)
+                        if pub_rep is not None and pub_rep.exempts_paper(paper):
+                            pass
+                        elif pub_ex is not None and not pub_ex.isdisjoint(
+                            ev_keys if ev_keys is not None else _exact_evidence_keys(paper)
+                        ):
                             pass
                         elif _has_hit(self.pub_by_key[key]):
                             return True
@@ -664,6 +820,8 @@ class _GroupConflictIndex:
             return b.conflicts_with_paper(a.single_pid, dataset, ignore_cluster_seeds=ignore_cluster_seeds)
         if a.common_evidence and b.common_evidence and not a.common_evidence.isdisjoint(b.common_evidence):
             return False
+        if a.common_abs is not None and b.common_abs is not None and a.common_abs.matches_summary(b.common_abs):
+            return False
 
         def _lists_conflict(list_a: List[str], list_b: List[str]) -> bool:
             return _cross_lists_conflict(list_a, list_b, dataset, ignore_cluster_seeds=ignore_cluster_seeds)
@@ -679,11 +837,17 @@ class _GroupConflictIndex:
                 and b.pub_sids is not None
                 and a.pub_common_exempt is not None
                 and b.pub_common_exempt is not None
+                and a.pub_reprint is not None
+                and b.pub_reprint is not None
             )
             for key in a.pub_by_key.keys() & b.pub_by_key.keys():
                 if (a.strict_pub_keys and key in a.strict_pub_keys) or (b.strict_pub_keys and key in b.strict_pub_keys):
                     sa, sb = a.pub_sids[key], b.pub_sids[key]
                     if len(sa) > 1 or len(sb) > 1 or sa != sb:
+                        rep_a = a.pub_reprint.get(key)
+                        rep_b = b.pub_reprint.get(key)
+                        if rep_a is not None and rep_b is not None and rep_a.exempts_summary(rep_b):
+                            continue
                         ex_a = a.pub_common_exempt.get(key)
                         ex_b = b.pub_common_exempt.get(key)
                         if ex_a and ex_b and not ex_a.isdisjoint(ex_b):

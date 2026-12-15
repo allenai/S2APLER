@@ -2538,3 +2538,64 @@ class TestReviewRegressionFixes:
             dt = time.perf_counter() - t0
             assert len(out) == 1 and len(next(iter(out.values()))) == n
             assert dt < 1.0, f"incremental shared-URI screening took {dt:.2f}s (grobid_seed={with_grobid_seed})"
+
+    def test_incremental_publisher_screening_stays_linear_for_adjacent_reprints_and_shared_abstracts(self):
+        # Astra round-18 #1: short-title reprints with alternating adjacent years (gap < 3) and
+        # differing-prefix long shared abstracts must stay O(N) via _PubReprintSummary / _AbsWordsSummary,
+        # while a year gap >= 3 still separates.
+        import time
+
+        n = 1500
+        clusterer = Clusterer(FeaturizationInfo(), _ConstantClassifier(0.9), n_jobs=1)
+        clusterer.set_params({"eps": 0.5})
+
+        papers_rep = {
+            str(i): _paper(
+                title="Editorial",
+                authors=[("A", "Smith")],
+                source="UChicago",
+                source_id=str(i),
+                pdf_hash="h",
+                year=2020 + (i % 2),
+            )
+            for i in range(n)
+        }
+        ds_rep = PDData(papers_rep, name="inc_reprint_adj", mode="inference", cluster_seeds={"0": {"1": "require"}})
+        t0 = time.perf_counter()
+        out_rep = clusterer.predict_incremental(list(ds_rep.papers), ds_rep)
+        dt_rep = time.perf_counter() - t0
+        assert len(out_rep) == 1 and len(next(iter(out_rep.values()))) == n
+        assert dt_rep < 1.0, f"incremental adjacent-year reprint screening took {dt_rep:.2f}s"
+
+        papers_gap3 = {
+            "0": _paper(
+                title="Editorial", authors=[("A", "Smith")], source="UChicago", source_id="0", pdf_hash="h", year=2020
+            ),
+            "1": _paper(
+                title="Editorial", authors=[("A", "Smith")], source="UChicago", source_id="1", pdf_hash="h", year=2021
+            ),
+            "2": _paper(
+                title="Editorial", authors=[("A", "Smith")], source="UChicago", source_id="2", pdf_hash="h", year=2023
+            ),
+        }
+        ds_gap3 = PDData(papers_gap3, name="inc_reprint_gap3", mode="inference", cluster_seeds={"0": {"1": "require"}})
+        out_gap3 = clusterer.predict_incremental(list(ds_gap3.papers), ds_gap3)
+        assert {frozenset(v) for v in out_gap3.values()} == {frozenset({"0", "1"}), frozenset({"2"})}
+
+        shared_body = " ".join(f"word{j}" for j in range(50))
+        papers_abs = {
+            str(i): _paper(
+                title="Editorial",
+                source="UChicago",
+                source_id=str(i),
+                pdf_hash="h",
+                abstract=f"issue{i} {shared_body}",
+            )
+            for i in range(1000)
+        }
+        ds_abs = PDData(papers_abs, name="inc_diff_prefix_abs", mode="inference", cluster_seeds={"0": {"1": "require"}})
+        t1 = time.perf_counter()
+        out_abs = clusterer.predict_incremental(list(ds_abs.papers), ds_abs)
+        dt_abs = time.perf_counter() - t1
+        assert len(out_abs) == 1 and len(next(iter(out_abs.values()))) == 1000
+        assert dt_abs < 1.0, f"incremental differing-prefix abstract screening took {dt_abs:.2f}s"
