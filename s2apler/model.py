@@ -290,7 +290,7 @@ class _IdCorroborationMeta:
 
 
 class _GroupConflictIndex:
-    """Per-cluster O(1) conflict-screening index for incremental joins and PDF bridge guards."""
+    """Per-cluster O(1) conflict-screening index with lazy slots so inert singletons stay tiny."""
 
     __slots__ = (
         "size",
@@ -312,51 +312,85 @@ class _GroupConflictIndex:
     def __init__(self) -> None:
         self.size: int = 0
         self.single_pid: Optional[str] = None
-        self.work_ids: Set[Tuple[str, str]] = set()
-        self.pub_by_key: Dict[str, List[str]] = {}
-        self.pub_sids: Dict[str, Set[str]] = {}
-        self.strict_pub_keys: Set[str] = set()
-        self.doi_by_suffix: Dict[str, List[str]] = {}
-        self.doi_meta = _IdCorroborationMeta()
-        self.pmid_by_val: Dict[str, List[str]] = {}
-        self.pmid_meta = _IdCorroborationMeta()
-        self.headers_by_title: Dict[str, Dict[str, List[str]]] = {}
-        self.notices: List[str] = []
-        self.non_notices: List[str] = []
-        self.boiler_by_pdf: Dict[Optional[str], _BoilerplateBucket] = {}
+        self.work_ids: Optional[Set[Tuple[str, str]]] = None
+        self.pub_by_key: Optional[Dict[str, List[str]]] = None
+        self.pub_sids: Optional[Dict[str, Set[str]]] = None
+        self.strict_pub_keys: Optional[Set[str]] = None
+        self.doi_by_suffix: Optional[Dict[str, List[str]]] = None
+        self.doi_meta: Optional[_IdCorroborationMeta] = None
+        self.pmid_by_val: Optional[Dict[str, List[str]]] = None
+        self.pmid_meta: Optional[_IdCorroborationMeta] = None
+        self.headers_by_title: Optional[Dict[str, Dict[str, List[str]]]] = None
+        self.notices: Optional[List[str]] = None
+        self.non_notices: Optional[List[str]] = None
+        self.boiler_by_pdf: Optional[Dict[Optional[str], _BoilerplateBucket]] = None
+
+    def all_pids(self) -> List[str]:
+        if self.notices and self.non_notices:
+            return self.notices + self.non_notices
+        if self.notices:
+            return list(self.notices)
+        if self.non_notices:
+            return list(self.non_notices)
+        return []
 
     def add(self, pid: str, dataset: PDData) -> None:
         paper = dataset.papers[pid]
         self.single_pid = pid if self.size == 0 else None
         self.size += 1
-        if paper.doi:
-            self.work_ids.add(("doi", paper.doi))
-        if paper.pmid:
-            self.work_ids.add(("pmid", paper.pmid))
-            self.pmid_by_val.setdefault(paper.pmid, []).append(pid)
-            self.pmid_meta.add(paper)
-        if paper.arxiv_id:
-            self.work_ids.add(("arxiv_id", paper.arxiv_id))
+        if paper.doi or paper.pmid or paper.arxiv_id:
+            if self.work_ids is None:
+                self.work_ids = set()
+            if paper.doi:
+                self.work_ids.add(("doi", paper.doi))
+            if paper.pmid:
+                self.work_ids.add(("pmid", paper.pmid))
+                if self.pmid_by_val is None:
+                    self.pmid_by_val = {}
+                    self.pmid_meta = _IdCorroborationMeta()
+                self.pmid_by_val.setdefault(paper.pmid, []).append(pid)
+                assert self.pmid_meta is not None
+                self.pmid_meta.add(paper)
+            if paper.arxiv_id:
+                self.work_ids.add(("arxiv_id", paper.arxiv_id))
         if paper.allow_merge_distinct_ids is not True and isinstance(paper.source_id, str):
             sid = paper.source_id.strip()
             if sid:
                 key = source_key(paper.source)
                 if key:
+                    if self.pub_by_key is None:
+                        self.pub_by_key = {}
+                        self.pub_sids = {}
                     self.pub_by_key.setdefault(key, []).append(pid)
+                    assert self.pub_sids is not None
                     self.pub_sids.setdefault(key, set()).add(sid)
                     if _is_strict_publisher(paper):
+                        if self.strict_pub_keys is None:
+                            self.strict_pub_keys = set()
                         self.strict_pub_keys.add(key)
         dsuf = _doi_suffix(paper)
         if dsuf is not None:
+            if self.doi_by_suffix is None:
+                self.doi_by_suffix = {}
+                self.doi_meta = _IdCorroborationMeta()
             self.doi_by_suffix.setdefault(dsuf, []).append(pid)
+            assert self.doi_meta is not None
             self.doi_meta.add(paper)
         if pid in dataset.running_headers and paper.title and paper.pdf_hash:
+            if self.headers_by_title is None:
+                self.headers_by_title = {}
             self.headers_by_title.setdefault(paper.title, {}).setdefault(paper.pdf_hash, []).append(pid)
         if pid in dataset.correction_notices:
+            if self.notices is None:
+                self.notices = []
             self.notices.append(pid)
         else:
+            if self.non_notices is None:
+                self.non_notices = []
             self.non_notices.append(pid)
         if _is_boilerplate_title(paper.title):
+            if self.boiler_by_pdf is None:
+                self.boiler_by_pdf = {}
             pdf_key = paper.pdf_hash if paper.pdf_hash and paper.pdf_hash not in dataset.multi_doi_pdf_hashes else None
             bucket = self.boiler_by_pdf.get(pdf_key)
             if bucket is None:
@@ -367,30 +401,74 @@ class _GroupConflictIndex:
     def merge_from(self, other: "_GroupConflictIndex") -> None:
         self.size += other.size
         self.single_pid = None
-        self.work_ids |= other.work_ids
-        for key, pids in other.pub_by_key.items():
-            self.pub_by_key.setdefault(key, []).extend(pids)
-        for key, sids in other.pub_sids.items():
-            self.pub_sids.setdefault(key, set()).update(sids)
-        self.strict_pub_keys |= other.strict_pub_keys
-        for suf, pids in other.doi_by_suffix.items():
-            self.doi_by_suffix.setdefault(suf, []).extend(pids)
-        self.doi_meta.merge_from(other.doi_meta)
-        for pm, pids in other.pmid_by_val.items():
-            self.pmid_by_val.setdefault(pm, []).extend(pids)
-        self.pmid_meta.merge_from(other.pmid_meta)
-        for title, by_hash in other.headers_by_title.items():
-            dest = self.headers_by_title.setdefault(title, {})
-            for h, pids in by_hash.items():
-                dest.setdefault(h, []).extend(pids)
-        self.notices.extend(other.notices)
-        self.non_notices.extend(other.non_notices)
-        for pdf_key, bucket in other.boiler_by_pdf.items():
-            dest_bucket = self.boiler_by_pdf.get(pdf_key)
-            if dest_bucket is None:
-                self.boiler_by_pdf[pdf_key] = bucket
+        if other.work_ids:
+            if self.work_ids is None:
+                self.work_ids = set(other.work_ids)
             else:
-                dest_bucket.merge_from(bucket)
+                self.work_ids |= other.work_ids
+        if other.pub_by_key:
+            if self.pub_by_key is None:
+                self.pub_by_key = other.pub_by_key
+                self.pub_sids = other.pub_sids
+            else:
+                assert self.pub_sids is not None and other.pub_sids is not None
+                for key, pids in other.pub_by_key.items():
+                    self.pub_by_key.setdefault(key, []).extend(pids)
+                for key, sids in other.pub_sids.items():
+                    self.pub_sids.setdefault(key, set()).update(sids)
+        if other.strict_pub_keys:
+            if self.strict_pub_keys is None:
+                self.strict_pub_keys = set(other.strict_pub_keys)
+            else:
+                self.strict_pub_keys |= other.strict_pub_keys
+        if other.doi_by_suffix:
+            assert other.doi_meta is not None
+            if self.doi_by_suffix is None:
+                self.doi_by_suffix = other.doi_by_suffix
+                self.doi_meta = other.doi_meta
+            else:
+                assert self.doi_meta is not None
+                for suf, pids in other.doi_by_suffix.items():
+                    self.doi_by_suffix.setdefault(suf, []).extend(pids)
+                self.doi_meta.merge_from(other.doi_meta)
+        if other.pmid_by_val:
+            assert other.pmid_meta is not None
+            if self.pmid_by_val is None:
+                self.pmid_by_val = other.pmid_by_val
+                self.pmid_meta = other.pmid_meta
+            else:
+                assert self.pmid_meta is not None
+                for pm, pids in other.pmid_by_val.items():
+                    self.pmid_by_val.setdefault(pm, []).extend(pids)
+                self.pmid_meta.merge_from(other.pmid_meta)
+        if other.headers_by_title:
+            if self.headers_by_title is None:
+                self.headers_by_title = other.headers_by_title
+            else:
+                for title, by_hash in other.headers_by_title.items():
+                    dest = self.headers_by_title.setdefault(title, {})
+                    for h, pids in by_hash.items():
+                        dest.setdefault(h, []).extend(pids)
+        if other.notices:
+            if self.notices is None:
+                self.notices = other.notices
+            else:
+                self.notices.extend(other.notices)
+        if other.non_notices:
+            if self.non_notices is None:
+                self.non_notices = other.non_notices
+            else:
+                self.non_notices.extend(other.non_notices)
+        if other.boiler_by_pdf:
+            if self.boiler_by_pdf is None:
+                self.boiler_by_pdf = other.boiler_by_pdf
+            else:
+                for pdf_key, bucket in other.boiler_by_pdf.items():
+                    dest_bucket = self.boiler_by_pdf.get(pdf_key)
+                    if dest_bucket is None:
+                        self.boiler_by_pdf[pdf_key] = bucket
+                    else:
+                        dest_bucket.merge_from(bucket)
 
     def shares_direct_work_id(self, paper: Paper) -> bool:
         if not self.work_ids:
@@ -422,11 +500,19 @@ class _GroupConflictIndex:
         elif self.notices and _has_hit(self.notices):
             return True
 
-        if paper.allow_merge_distinct_ids is not True and isinstance(paper.source_id, str):
+        if self.pub_by_key and paper.allow_merge_distinct_ids is not True and isinstance(paper.source_id, str):
             sid = paper.source_id.strip()
             if sid:
                 key = source_key(paper.source)
-                if key and key in self.pub_by_key and (_is_strict_publisher(paper) or key in self.strict_pub_keys):
+                if (
+                    key
+                    and key in self.pub_by_key
+                    and (
+                        _is_strict_publisher(paper)
+                        or (self.strict_pub_keys is not None and key in self.strict_pub_keys)
+                    )
+                ):
+                    assert self.pub_sids is not None
                     sids = self.pub_sids[key]
                     if (len(sids) > 1 or sid not in sids) and _has_hit(self.pub_by_key[key]):
                         return True
@@ -435,6 +521,7 @@ class _GroupConflictIndex:
         if (
             dsuf is not None
             and self.doi_by_suffix
+            and self.doi_meta is not None
             and (len(self.doi_by_suffix) > 1 or dsuf not in self.doi_by_suffix)
             and self.doi_meta.can_corroborate_paper(paper)
         ):
@@ -445,6 +532,7 @@ class _GroupConflictIndex:
         if (
             paper.pmid
             and self.pmid_by_val
+            and self.pmid_meta is not None
             and (len(self.pmid_by_val) > 1 or paper.pmid not in self.pmid_by_val)
             and self.pmid_meta.can_corroborate_paper(paper)
         ):
@@ -452,14 +540,14 @@ class _GroupConflictIndex:
                 if other_pm != paper.pmid and _has_hit(pids):
                     return True
 
-        if pid in dataset.running_headers and paper.title and paper.pdf_hash:
+        if self.headers_by_title and pid in dataset.running_headers and paper.title and paper.pdf_hash:
             by_hash = self.headers_by_title.get(paper.title)
             if by_hash:
                 for other_hash, pids in by_hash.items():
                     if other_hash != paper.pdf_hash and _has_hit(pids):
                         return True
 
-        if _is_boilerplate_title(paper.title) and self.boiler_by_pdf:
+        if self.boiler_by_pdf and _is_boilerplate_title(paper.title):
             my_pdf = paper.pdf_hash if paper.pdf_hash and paper.pdf_hash not in dataset.multi_doi_pdf_hashes else None
             for other_pdf, bucket in self.boiler_by_pdf.items():
                 if my_pdf is not None and other_pdf == my_pdf:
@@ -486,15 +574,21 @@ class _GroupConflictIndex:
         ):
             return True
 
-        for key in a.pub_by_key.keys() & b.pub_by_key.keys():
-            if key in a.strict_pub_keys or key in b.strict_pub_keys:
-                sa, sb = a.pub_sids[key], b.pub_sids[key]
-                if (len(sa) > 1 or len(sb) > 1 or sa != sb) and _lists_conflict(a.pub_by_key[key], b.pub_by_key[key]):
-                    return True
+        if a.pub_by_key and b.pub_by_key and (a.strict_pub_keys or b.strict_pub_keys):
+            assert a.pub_sids is not None and b.pub_sids is not None
+            for key in a.pub_by_key.keys() & b.pub_by_key.keys():
+                if (a.strict_pub_keys and key in a.strict_pub_keys) or (b.strict_pub_keys and key in b.strict_pub_keys):
+                    sa, sb = a.pub_sids[key], b.pub_sids[key]
+                    if (len(sa) > 1 or len(sb) > 1 or sa != sb) and _lists_conflict(
+                        a.pub_by_key[key], b.pub_by_key[key]
+                    ):
+                        return True
 
         if (
             a.doi_by_suffix
             and b.doi_by_suffix
+            and a.doi_meta is not None
+            and b.doi_meta is not None
             and (
                 len(a.doi_by_suffix) > 1 or len(b.doi_by_suffix) > 1 or a.doi_by_suffix.keys() != b.doi_by_suffix.keys()
             )
@@ -508,6 +602,8 @@ class _GroupConflictIndex:
         if (
             a.pmid_by_val
             and b.pmid_by_val
+            and a.pmid_meta is not None
+            and b.pmid_meta is not None
             and (len(a.pmid_by_val) > 1 or len(b.pmid_by_val) > 1 or a.pmid_by_val.keys() != b.pmid_by_val.keys())
             and a.pmid_meta.can_corroborate_meta(b.pmid_meta)
         ):
@@ -516,13 +612,14 @@ class _GroupConflictIndex:
             if _lists_conflict(list_a, list_b):
                 return True
 
-        for title in a.headers_by_title.keys() & b.headers_by_title.keys():
-            ha, hb = a.headers_by_title[title], b.headers_by_title[title]
-            if len(ha) > 1 or len(hb) > 1 or ha.keys() != hb.keys():
-                list_a = [pid for pids in ha.values() for pid in pids]
-                list_b = [pid for pids in hb.values() for pid in pids]
-                if _lists_conflict(list_a, list_b):
-                    return True
+        if a.headers_by_title and b.headers_by_title:
+            for title in a.headers_by_title.keys() & b.headers_by_title.keys():
+                ha, hb = a.headers_by_title[title], b.headers_by_title[title]
+                if len(ha) > 1 or len(hb) > 1 or ha.keys() != hb.keys():
+                    list_a = [pid for pids in ha.values() for pid in pids]
+                    list_b = [pid for pids in hb.values() for pid in pids]
+                    if _lists_conflict(list_a, list_b):
+                        return True
 
         if a.boiler_by_pdf and b.boiler_by_pdf:
             for pdf_a, bucket_a in a.boiler_by_pdf.items():
@@ -552,7 +649,7 @@ def _reattach_conflicts(
     p1 = dataset.papers[pid]
     require = {} if ignore_cluster_seeds else dataset.cluster_seeds_require
     seed_pid = require.get(pid)
-    for other_pid in chain(anchor_idx.notices, anchor_idx.non_notices):
+    for other_pid in anchor_idx.all_pids():
         if seed_pid is not None and require.get(other_pid) == seed_pid:
             continue
         if not dataset.has_post_cluster_conflict(pid, other_pid):
@@ -710,6 +807,24 @@ def _join_clusters_by_ids(
             require_seeds[kept] |= require_seeds.pop(merged)
         return True
 
+    # Resolve explicit must-links (require seeds and zero-distance partial_supervision) before
+    # optional pdf_hash bridges so greedy PDF attachment cannot split a must-link component.
+    if not ignore_cluster_seeds and dataset.cluster_seeds_require:
+        by_req: Dict[int, List[int]] = defaultdict(list)
+        for pid, lbl in zip(paper_ids, labels):
+            cid = dataset.cluster_seeds_require.get(pid)
+            if cid is not None:
+                by_req[cid].append(lbl)
+        for req_labels in by_req.values():
+            if len(req_labels) > 1:
+                first_lbl = req_labels[0]
+                for other_lbl in req_labels[1:]:
+                    union(first_lbl, other_lbl, may_join_titled=join_titled, pdf=None)
+    if partial_supervision:
+        for (pid_a, pid_b), dist_val in partial_supervision.items():
+            if dist_val == 0 and pid_a in label_of and pid_b in label_of and pid_a != pid_b:
+                union(label_of[pid_a], label_of[pid_b], may_join_titled=join_titled, pdf=None)
+
     # Resolve direct work identifiers (doi/pmid/arxiv_id) first so a noisy PDF bridge cannot
     # preempt or tangle work-ID groups.
     groups_for_key: Dict[Tuple[str, str], List[int]] = {}
@@ -780,60 +895,264 @@ def _join_clusters_by_ids(
                 if not may_join_titled and ri < first_null_label:
                     ri_titled = True
 
-    def _batch_join_pdf_roots(roots: List[int], pdf_hash: str, may_join_titled: bool) -> None:
-        r_count = len(roots)
-        all_pids: List[str] = []
-        root_of_pos_list: List[int] = []
-        for r_idx, root in enumerate(roots):
-            g_idx = group_indices[root]
-            group_pids = g_idx.notices + g_idx.non_notices
-            all_pids.extend(group_pids)
-            root_of_pos_list.extend([r_idx] * len(group_pids))
-        masked = _cluster_conflict_mask(all_pids, dataset, {}, ignore_cluster_seeds=ignore_cluster_seeds)
-        if masked is None:
-            _union_compatible_roots(roots, may_join_titled=may_join_titled)
+    def _attach_inert_roots(surviving_active: List[int], inert_roots: List[int], may_join_titled: bool) -> None:
+        """Attach conflict-inert roots without ever merging two surviving_active roots together."""
+        if not inert_roots:
             return
-        i_sub, j_sub, conflict_mask = masked
-        root_of_pos = np.asarray(root_of_pos_list, dtype=np.int32)
-        ci = root_of_pos[i_sub[conflict_mask]]
-        cj = root_of_pos[j_sub[conflict_mask]]
-        diff_r = ci != cj
-        if not diff_r.any():
-            _union_compatible_roots(roots, may_join_titled=may_join_titled)
+        if may_join_titled:
+            active_reps = list(dict.fromkeys(find(r) for r in surviving_active))
+            inert_reps: List[int] = []
+            for ir in inert_roots:
+                for idx, rep in enumerate(active_reps):
+                    if union(rep, ir, may_join_titled=True, pdf=None):
+                        active_reps[idx] = find(rep)
+                        break
+                else:
+                    for idx, rep in enumerate(inert_reps):
+                        if union(rep, ir, may_join_titled=True, pdf=None):
+                            inert_reps[idx] = find(rep)
+                            break
+                    else:
+                        inert_reps.append(find(ir))
             return
-        blocked_pdfs.add(pdf_hash)
-        root_conflict = np.zeros((r_count, r_count), dtype=bool)
-        ci_d, cj_d = ci[diff_r], cj[diff_r]
-        root_conflict[ci_d, cj_d] = True
-        root_conflict[cj_d, ci_d] = True
-        if int(root_conflict.sum()) >= r_count * (r_count - 1):
-            return
-        local_parent = list(range(r_count))
 
-        def _lfind(x: int) -> int:
-            while local_parent[x] != x:
-                local_parent[x] = local_parent[local_parent[x]]
-                x = local_parent[x]
-            return x
-
-        for a_i in range(r_count):
-            ra = _lfind(a_i)
-            if ra != a_i:
+        # may_join_titled=False: titled roots stay separate anchors; inert null roots attach to
+        # the first compatible titled anchor, then to active null reps, then to inert null reps.
+        active_dedup = list(dict.fromkeys(find(r) for r in surviving_active))
+        titled_anchors = [r for r in active_dedup if r < first_null_label]
+        active_nulls = [r for r in active_dedup if r >= first_null_label]
+        inert_nulls: List[int] = []
+        for ir in inert_roots:
+            r = find(ir)
+            if r < first_null_label:
+                titled_anchors.append(r)
+            else:
+                inert_nulls.append(r)
+        if not inert_nulls:
+            return
+        inert_null_reps: List[int] = []
+        for n_root in inert_nulls:
+            attached = False
+            for t_root in titled_anchors:
+                if union(t_root, n_root, may_join_titled=False, pdf=None):
+                    attached = True
+                    break
+            if attached:
                 continue
-            ra_titled = not may_join_titled and find(roots[ra]) < first_null_label
-            compat = np.flatnonzero(~root_conflict[ra, a_i + 1 :]) + (a_i + 1)
-            for b_i in compat.tolist():
-                rb = _lfind(b_i)
-                if rb == ra or root_conflict[ra, rb]:
-                    continue
-                if ra_titled and find(roots[rb]) < first_null_label:
-                    continue
-                if union(roots[ra], roots[rb], may_join_titled=may_join_titled, pdf=None):
-                    local_parent[rb] = ra
-                    root_conflict[ra] |= root_conflict[rb]
-                    root_conflict[:, ra] |= root_conflict[:, rb]
-                    if not may_join_titled and find(roots[ra]) < first_null_label:
-                        ra_titled = True
+            for idx, rep in enumerate(active_nulls):
+                if union(rep, n_root, may_join_titled=False, pdf=None):
+                    active_nulls[idx] = find(rep)
+                    attached = True
+                    break
+            if attached:
+                continue
+            for idx, rep in enumerate(inert_null_reps):
+                if union(rep, n_root, may_join_titled=False, pdf=None):
+                    inert_null_reps[idx] = find(rep)
+                    break
+            else:
+                inert_null_reps.append(find(n_root))
+
+    def _partition_active_roots(roots: List[int]) -> Tuple[List[int], List[int]]:
+        """Split roots in O(R) into those that can participate in an active conflict trigger vs inert roots."""
+        gs = [group_indices[r] for r in roots]
+        if any(g.notices for g in gs):
+            return roots, []
+
+        pub_sids_all: Dict[str, Set[str]] = defaultdict(set)
+        strict_pub_all: Set[str] = set()
+        doi_sufs_all: Set[str] = set()
+        doi_meta_all = _IdCorroborationMeta()
+        pmid_vals_all: Set[str] = set()
+        pmid_meta_all = _IdCorroborationMeta()
+        header_hashes_all: Dict[str, Set[str]] = defaultdict(set)
+        boiler_roots = 0
+        boiler_pdfs_all: Set[Optional[str]] = set()
+
+        for g in gs:
+            if g.pub_sids:
+                for k, sids in g.pub_sids.items():
+                    pub_sids_all[k].update(sids)
+            if g.strict_pub_keys:
+                strict_pub_all |= g.strict_pub_keys
+            if g.doi_by_suffix and g.doi_meta is not None:
+                doi_sufs_all |= g.doi_by_suffix.keys()
+                doi_meta_all.merge_from(g.doi_meta)
+            if g.pmid_by_val and g.pmid_meta is not None:
+                pmid_vals_all |= g.pmid_by_val.keys()
+                pmid_meta_all.merge_from(g.pmid_meta)
+            if g.headers_by_title:
+                for title, hmap in g.headers_by_title.items():
+                    header_hashes_all[title].update(hmap.keys())
+            if g.boiler_by_pdf:
+                boiler_roots += 1
+                boiler_pdfs_all |= g.boiler_by_pdf.keys()
+
+        active_pub_keys = {k for k in strict_pub_all if len(pub_sids_all[k]) >= 2}
+        active_doi = len(doi_sufs_all) >= 2 and doi_meta_all.can_corroborate_self()
+        active_pmid = len(pmid_vals_all) >= 2 and pmid_meta_all.can_corroborate_self()
+        active_header_titles = {t for t, hs in header_hashes_all.items() if len(hs) >= 2}
+        active_boiler = boiler_roots >= 2 and not (len(boiler_pdfs_all) == 1 and None not in boiler_pdfs_all)
+
+        if not (active_pub_keys or active_doi or active_pmid or active_header_titles or active_boiler):
+            return [], roots
+
+        active: List[int] = []
+        inert: List[int] = []
+        for r, g in zip(roots, gs):
+            if (
+                (active_pub_keys and g.pub_by_key and not active_pub_keys.isdisjoint(g.pub_by_key))
+                or (active_doi and g.doi_by_suffix)
+                or (active_pmid and g.pmid_by_val)
+                or (
+                    active_header_titles
+                    and g.headers_by_title
+                    and not active_header_titles.isdisjoint(g.headers_by_title)
+                )
+                or (active_boiler and g.boiler_by_pdf)
+            ):
+                active.append(r)
+            else:
+                inert.append(r)
+        return active, inert
+
+    def _batch_join_pdf_roots(roots: List[int], pdf_hash: str, may_join_titled: bool) -> None:
+        active_roots, inert_roots = _partition_active_roots(roots)
+        if not active_roots:
+            _union_compatible_roots(roots, may_join_titled=may_join_titled)
+            return
+        if len(active_roots) <= 8:
+            _pairwise_join_pdf_roots(active_roots, pdf_hash, may_join_titled=may_join_titled)
+            _attach_inert_roots(active_roots, inert_roots, may_join_titled=may_join_titled)
+            return
+
+        # Bounded-memory streaming batch resolution: evaluates conflicts in O(m) linear memory
+        # using chunks of <=128k pairs, never allocating a full O(m^2) triangular pair matrix.
+        all_pids: List[str] = []
+        root_pos: List[List[int]] = []
+        for root in active_roots:
+            g_pids = group_indices[root].all_pids()
+            start = len(all_pids)
+            all_pids.extend(g_pids)
+            root_pos.append(list(range(start, start + len(g_pids))))
+
+        prep = _PreparedConflictArrays.build(all_pids, dataset, ignore_cluster_seeds=ignore_cluster_seeds)
+        if prep is None:
+            _union_compatible_roots(roots, may_join_titled=may_join_titled)
+            return
+
+        uri_sets: Optional[List[Set[str]]] = None
+        if any(p.source_uris for p in prep.member_papers):
+            uri_sets = [set(p.source_uris) if p.source_uris else set() for p in prep.member_papers]
+
+        def _uri_ev_for(i_arr: np.ndarray, j_arr: np.ndarray) -> Optional[np.ndarray]:
+            if uri_sets is None:
+                return None
+            return np.fromiter(
+                (
+                    bool(uri_sets[int(a)] and not uri_sets[int(a)].isdisjoint(uri_sets[int(b)]))
+                    for a, b in zip(i_arr, j_arr)
+                ),
+                dtype=bool,
+                count=len(i_arr),
+            )
+
+        rep_roots: List[int] = []
+        rep_pos: List[List[int]] = []
+        # When may_join_titled=False, seed all titled active roots as fixed initial reps first so
+        # titled roots never merge with each other and null roots prefer titled anchors.
+        if not may_join_titled:
+            stream_indices: List[int] = []
+            for idx, r in enumerate(active_roots):
+                if find(r) < first_null_label:
+                    rep_roots.append(find(r))
+                    rep_pos.append(list(root_pos[idx]))
+                else:
+                    stream_indices.append(idx)
+        else:
+            stream_indices = list(range(len(active_roots)))
+
+        batch_size = 64
+        max_chunk_pairs = 128_000
+        for b_start in range(0, len(stream_indices), batch_size):
+            batch_idxs = stream_indices[b_start : b_start + batch_size]
+            nb = len(batch_idxs)
+            k_reps = len(rep_roots)
+
+            batch_pids_arr = np.array([p for idx in batch_idxs for p in root_pos[idx]], dtype=np.int32)
+            batch_owner = np.array([b_i for b_i, idx in enumerate(batch_idxs) for _ in root_pos[idx]], dtype=np.int32)
+
+            # Columns 0..k_reps-1: pre-existing reps; columns k_reps..k_reps+nb-1: within-batch.
+            batch_conflict = np.zeros((nb, k_reps + nb), dtype=bool)
+            within_conflict = np.zeros((nb, nb), dtype=bool)
+
+            if k_reps > 0 and len(batch_pids_arr) > 0:
+                rep_pids_arr = np.array([p for positions in rep_pos for p in positions], dtype=np.int32)
+                rep_owner = np.array([r_k for r_k, positions in enumerate(rep_pos) for _ in positions], dtype=np.int32)
+                n_bp = len(batch_pids_arr)
+                n_rp = len(rep_pids_arr)
+                chunk_r = max(1, max_chunk_pairs // max(1, n_bp))
+                for r0 in range(0, n_rp, chunk_r):
+                    r1 = min(n_rp, r0 + chunk_r)
+                    cr = r1 - r0
+                    i_c = np.repeat(batch_pids_arr, cr)
+                    j_c = np.tile(rep_pids_arr[r0:r1], n_bp)
+                    cm = prep.eval_pairs(i_c, j_c, _uri_ev_for(i_c, j_c))
+                    if cm.any():
+                        blocked_pdfs.add(pdf_hash)
+                        hits = np.flatnonzero(cm)
+                        b_hits = batch_owner[hits // cr]
+                        r_hits = rep_owner[r0 + (hits % cr)]
+                        batch_conflict[b_hits, r_hits] = True
+
+            if nb >= 2 and len(batch_pids_arr) >= 2:
+                wi, wj = np.triu_indices(len(batch_pids_arr), k=1)
+                pi = batch_pids_arr[wi]
+                pj = batch_pids_arr[wj]
+                cm = prep.eval_pairs(pi, pj, _uri_ev_for(pi, pj))
+                if cm.any():
+                    ci = batch_owner[wi[cm]]
+                    cj = batch_owner[wj[cm]]
+                    diff_b = ci != cj
+                    if diff_b.any():
+                        blocked_pdfs.add(pdf_hash)
+                        ci_d, cj_d = ci[diff_b], cj[diff_b]
+                        within_conflict[ci_d, cj_d] = True
+                        within_conflict[cj_d, ci_d] = True
+                        batch_conflict[:, k_reps:] = within_conflict
+
+            # Active column indices: pre-existing 0..k_reps-1 plus newly created reps in this batch.
+            # Keep active columns compact in 0..n_active-1 via a direct list so NumPy flatnonzero
+            # skips all-conflicting rows in C instead of scanning O(R^2) True booleans in Python.
+            active_cols: List[int] = list(range(k_reps))
+            col_to_rep: Dict[int, int] = {c: c for c in range(k_reps)}
+            for b_i, r_idx in enumerate(batch_idxs):
+                cand_root = find(active_roots[r_idx])
+                cand_titled = not may_join_titled and cand_root < first_null_label
+                merged = False
+                row = batch_conflict[b_i]
+                compat_positions = np.flatnonzero(~row[active_cols]) if active_cols else ()
+                for pos in compat_positions:
+                    col = active_cols[int(pos)]
+                    rep_k = col_to_rep[col]
+                    if cand_titled and rep_roots[rep_k] < first_null_label:
+                        continue
+                    if union(rep_roots[rep_k], cand_root, may_join_titled=may_join_titled, pdf=None):
+                        rep_roots[rep_k] = find(rep_roots[rep_k])
+                        rep_pos[rep_k].extend(root_pos[r_idx])
+                        if b_i + 1 < nb:
+                            batch_conflict[b_i + 1 :, col] |= within_conflict[b_i + 1 :, b_i]
+                        merged = True
+                        break
+                if not merged:
+                    new_rep_k = len(rep_roots)
+                    rep_roots.append(cand_root)
+                    rep_pos.append(list(root_pos[r_idx]))
+                    new_col = k_reps + b_i
+                    active_cols.append(new_col)
+                    col_to_rep[new_col] = new_rep_k
+
+        _attach_inert_roots(rep_roots, inert_roots, may_join_titled=may_join_titled)
 
     def _join_pdf_roots(roots: List[int], pdf_hash: str, may_join_titled: bool) -> None:
         if len(roots) < 2:
@@ -1456,12 +1775,28 @@ def _refine_conflicting_clusters(
 
         seen_work_id: Dict[Tuple[str, str], int] = {}
         merged_any_work_id = False
+        pid_to_local = {pid: idx for idx, pid in enumerate(member_pids)}
+        disallow = dataset._disallow_partners() if (not ignore_cluster_seeds and dataset.cluster_seeds_disallow) else {}
+
+        def _is_disallowed(ia: int, ib: int) -> bool:
+            pa, pb = member_pids[ia], member_pids[ib]
+            if pb in disallow.get(pa, ()):
+                return True
+            if partial_supervision and (
+                partial_supervision.get((pa, pb), 0) >= LARGE_DISTANCE
+                or partial_supervision.get((pb, pa), 0) >= LARGE_DISTANCE
+            ):
+                return True
+            return False
+
+        must_link_pairs: List[Tuple[int, int]] = []
         for local_idx, pid in enumerate(member_pids):
             paper = dataset.papers[pid]
             for key in (
                 (("doi", paper.doi) if paper.doi else None),
                 (("pmid", paper.pmid) if paper.pmid else None),
                 (("arxiv_id", paper.arxiv_id) if paper.arxiv_id else None),
+                (("req_seed", str(require_seeds[pid])) if pid in require_seeds else None),
             ):
                 if key is None:
                     continue
@@ -1469,10 +1804,26 @@ def _refine_conflicting_clusters(
                 if first_idx is None:
                     seen_work_id[key] = local_idx
                 else:
+                    if key[0] == "req_seed":
+                        if _is_disallowed(first_idx, local_idx):
+                            continue
+                        must_link_pairs.append((first_idx, local_idx))
                     ra, rb = _id_find(first_idx), _id_find(local_idx)
                     if ra != rb:
                         id_parent[rb] = ra
                         merged_any_work_id = True
+
+        if partial_supervision:
+            for (pid_a, pid_b), dist_val in partial_supervision.items():
+                if dist_val == 0:
+                    ia = pid_to_local.get(pid_a)
+                    ib = pid_to_local.get(pid_b)
+                    if ia is not None and ib is not None and ia != ib and not _is_disallowed(ia, ib):
+                        must_link_pairs.append((ia, ib))
+                        ra, rb = _id_find(ia), _id_find(ib)
+                        if ra != rb:
+                            id_parent[rb] = ra
+                            merged_any_work_id = True
 
         propagated_mask = conflict_mask
         if merged_any_work_id:
@@ -1499,7 +1850,6 @@ def _refine_conflicting_clusters(
                     req_ids = np.array([require_seeds.get(pid, -1) for pid in member_pids], dtype=np.int64)
                     propagated_mask &= ~((req_ids[i_sub] >= 0) & (req_ids[i_sub] == req_ids[j_sub]))
                 if partial_supervision:
-                    pid_to_local = {pid: idx for idx, pid in enumerate(member_pids)}
                     for pid_a, pid_b in partial_supervision:
                         ia = pid_to_local.get(pid_a)
                         ib = pid_to_local.get(pid_b)
@@ -1509,6 +1859,10 @@ def _refine_conflicting_clusters(
                             propagated_mask[ia * m - ia * (ia + 1) // 2 + (ib - ia - 1)] = False
 
         sub_dists[propagated_mask] = np.asarray(LARGE_DISTANCE, dtype=sub_dists.dtype)
+        # Ensure explicit must-link pairs merge before any non-zero or conflicting edges.
+        for ia, ib in must_link_pairs:
+            u, v = (ia, ib) if ia < ib else (ib, ia)
+            sub_dists[u * m - u * (u + 1) // 2 + (v - u - 1)] = np.asarray(0.0, dtype=sub_dists.dtype)
 
         sub_model = make_cluster_model()
         with warnings.catch_warnings():
@@ -1516,39 +1870,53 @@ def _refine_conflicting_clusters(
             sub_model.fit(sub_dists)
         sub_labels = [int(x) for x in sub_model.labels_]
 
-        # Never split papers that share a require seed or an explicit zero-distance partial_supervision link.
-        must_link_label_groups: List[Set[int]] = []
-        if require_seeds:
-            seed_to_labels: Dict[int, Set[int]] = defaultdict(set)
-            for local_idx, pid in enumerate(member_pids):
-                if pid in require_seeds:
-                    seed_to_labels[require_seeds[pid]].add(sub_labels[local_idx])
-            must_link_label_groups.extend(lbls for lbls in seed_to_labels.values() if len(lbls) > 1)
-        if partial_supervision:
-            pid_to_local = {pid: idx for idx, pid in enumerate(member_pids)}
-            for (pid_a, pid_b), dist_val in partial_supervision.items():
-                if dist_val == 0:
-                    ia = pid_to_local.get(pid_a)
-                    ib = pid_to_local.get(pid_b)
-                    if ia is not None and ib is not None and sub_labels[ia] != sub_labels[ib]:
-                        must_link_label_groups.append({sub_labels[ia], sub_labels[ib]})
-        if must_link_label_groups:
-            lbl_parent = {lbl: lbl for lbl in set(sub_labels)}
+        # Never split papers that share a require seed or an explicit zero-distance partial_supervision link,
+        # without reintroducing a prohibited conflict between unrelated subcluster members.
+        if must_link_pairs:
+            ml_parent = list(range(m))
 
-            def _lbl_find(x: int) -> int:
-                while lbl_parent[x] != x:
-                    lbl_parent[x] = lbl_parent[lbl_parent[x]]
-                    x = lbl_parent[x]
+            def _ml_find(x: int) -> int:
+                while ml_parent[x] != x:
+                    ml_parent[x] = ml_parent[ml_parent[x]]
+                    x = ml_parent[x]
                 return x
 
-            for lbls in must_link_label_groups:
-                ordered = sorted(lbls)
-                root0 = _lbl_find(ordered[0])
-                for other in ordered[1:]:
-                    r = _lbl_find(other)
-                    if r != root0:
-                        lbl_parent[r] = root0
-            sub_labels = [_lbl_find(lbl) for lbl in sub_labels]
+            for ia, ib in must_link_pairs:
+                ra, rb = _ml_find(ia), _ml_find(ib)
+                if ra != rb:
+                    ml_parent[rb] = ra
+
+            ml_comps: Dict[int, List[int]] = defaultdict(list)
+            for idx in range(m):
+                ml_comps[_ml_find(idx)].append(idx)
+
+            conflict_adj: Optional[Dict[int, Set[int]]] = None
+            next_sub_lbl = max(sub_labels, default=-1) + 1
+            for comp in ml_comps.values():
+                if len(comp) < 2:
+                    continue
+                comp_lbls = set(sub_labels[idx] for idx in comp)
+                if len(comp_lbls) <= 1:
+                    continue
+                if conflict_adj is None:
+                    conflict_adj = defaultdict(set)
+                    for ci_p, cj_p in zip(i_sub[conflict_mask].tolist(), j_sub[conflict_mask].tolist()):
+                        conflict_adj[ci_p].add(cj_p)
+                        conflict_adj[cj_p].add(ci_p)
+                # Gather only the must-link component into a conflict-free target label (or a fresh
+                # label if every existing candidate label contains a conflicting bystander).
+                comp_set = set(comp)
+                target_lbl: Optional[int] = None
+                for cand_lbl in sorted(comp_lbls):
+                    others = [idx for idx, lbl in enumerate(sub_labels) if lbl == cand_lbl and idx not in comp_set]
+                    if not any(o in conflict_adj.get(c, ()) for c in comp for o in others):
+                        target_lbl = cand_lbl
+                        break
+                if target_lbl is None:
+                    target_lbl = next_sub_lbl
+                    next_sub_lbl += 1
+                for idx in comp:
+                    sub_labels[idx] = target_lbl
 
         if len(set(sub_labels)) <= 1:
             continue

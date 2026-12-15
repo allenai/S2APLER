@@ -1755,3 +1755,81 @@ class TestReviewRegressionFixes:
             tracemalloc.stop()
         assert len(set(joined)) == 1
         assert peak < 15 * 1024 * 1024, f"null-title PDF join peaked at {peak / (1024 * 1024):.1f} MiB"
+
+    def test_null_title_pdf_attachment_does_not_split_explicit_must_links(self):
+        # Astra round-8 #1: resolving must-links before optional pdf_hash joins prevents greedy
+        # PDF attachment from pairing record 1 with Springer 0 and splitting must-linked (1, 2).
+        clusterer = Clusterer(
+            FeaturizationInfo(),
+            _ConstantClassifier(0.1),
+            n_jobs=1,
+            use_default_constraints_as_supervision=True,
+        )
+        clusterer.set_params({"eps": 0.5})
+        for mode in ("require", "ps0"):
+            for n in (3, 9):
+                papers = {
+                    "0": _paper(title=None, source="Springer", source_id="s0", pdf_hash="h"),
+                    "1": _paper(title=None, source="Grobid", pdf_hash="h"),
+                    "2": _paper(title=None, source="Springer", source_id="s2", pdf_hash="h"),
+                }
+                for i in range(3, n):
+                    papers[str(i)] = _paper(title=None, source="Grobid", pdf_hash="h")
+                seeds = {"1": {"2": "require"}} if mode == "require" else None
+                psup = {("1", "2"): 0.0} if mode == "ps0" else {}
+                ds = PDData(papers, cluster_seeds=seeds, name=f"null_ml_{mode}_{n}", mode="inference")
+                pred, _ = clusterer.predict({"b": list(papers)}, ds, partial_supervision=psup)
+                groups = [set(g) for g in pred.values()]
+                assert any({"1", "2"}.issubset(g) for g in groups)
+                assert not any({"0", "2"}.issubset(g) for g in groups)
+
+    def test_refinement_must_link_repair_does_not_restore_publisher_conflict(self):
+        # Astra round-8 #2: propagating conflicts across must-link components ensures (1, 2)
+        # must-link splits cleanly into {0} and {1, 2} instead of restoring prohibited {0, 1, 2}.
+        clusterer = Clusterer(
+            FeaturizationInfo(),
+            _ConstantClassifier(0.1),
+            n_jobs=1,
+            use_default_constraints_as_supervision=True,
+        )
+        clusterer.set_params({"eps": 0.5})
+        for mode in ("require", "ps0"):
+            papers = {
+                "0": _paper(title="Sample", source="Springer", source_id="s0", pdf_hash="h"),
+                "1": _paper(title="Sample", source="Grobid", pdf_hash="h"),
+                "2": _paper(title="Sample", source="Springer", source_id="s2", pdf_hash="h"),
+            }
+            seeds = {"1": {"2": "require"}} if mode == "require" else None
+            psup = {("1", "2"): 0.0} if mode == "ps0" else {}
+            ds = PDData(papers, cluster_seeds=seeds, name=f"ref_ml_{mode}", mode="inference")
+            pred, _ = clusterer.predict({"b": ["0", "1", "2"]}, ds, partial_supervision=psup)
+            assert {frozenset(g) for g in pred.values()} == {frozenset({"0"}), frozenset({"1", "2"})}
+
+    def test_null_title_pdf_join_with_two_publishers_and_many_grobids_uses_linear_memory(self):
+        # Astra round-8 #3: 2 conflicting Springer + 1,998 inert Grobid null-title records sharing
+        # one PDF must not materialize a full 2,000x2,000 triangular conflict matrix (~78 MiB).
+        import tracemalloc
+
+        n = 2000
+        papers = {
+            "0": _paper(title=None, source="Springer", source_id="s0", pdf_hash="h"),
+            "1": _paper(title=None, source="Springer", source_id="s1", pdf_hash="h"),
+        }
+        for i in range(2, n):
+            papers[str(i)] = _paper(title=None, source="Grobid", pdf_hash="h")
+        ds = PDData(papers, name="null_sparse_pub_mem", mode="inference")
+        clusterer = Clusterer(
+            FeaturizationInfo(),
+            _ConstantClassifier(0.9),
+            n_jobs=1,
+            use_default_constraints_as_supervision=True,
+        )
+        clusterer.set_params({"eps": 0.5})
+        tracemalloc.start()
+        try:
+            pred, _ = clusterer.predict({"b": list(papers)}, ds)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        assert len(pred) == 2
+        assert peak < 5 * 1024 * 1024, f"sparse-publisher null-title join peaked at {peak / (1024 * 1024):.1f} MiB"
