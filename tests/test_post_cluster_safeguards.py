@@ -2728,3 +2728,79 @@ class TestReviewRegressionFixes:
         ds_null = PDData(papers_null, name="ps_ovr_null_dis", mode="inference", cluster_seeds={"a": {"n": "disallow"}})
         out_null, _ = c_true.predict({"b": ["a", "n"]}, ds_null, partial_supervision={("a", "n"): 0.0})
         assert {frozenset(v) for v in out_null.values()} == {frozenset({"a", "n"})}
+
+    def test_disabled_default_constraints_enforces_explicit_must_links_and_hard_cannot_links(self):
+        # Astra round-20 #1 & #2: when use_default_constraints_as_supervision=False, explicit
+        # partial_supervision must-links must not depend on an unrelated titleless paper, disabled
+        # singleton require seeds must not veto ps=0 titled/null joins, and explicit LARGE_DISTANCE
+        # cannot-links must still be enforced under single linkage.
+        from s2apler.consts import LARGE_DISTANCE
+        from s2apler.model import FastCluster
+
+        c_off = Clusterer(
+            FeaturizationInfo(),
+            _ConstantClassifier(0.95),
+            n_jobs=1,
+            use_default_constraints_as_supervision=False,
+        )
+        c_off.set_params({"eps": 0.5})
+        ps_chain = {("a", "b"): 0.0, ("b", "c"): 0.0, ("c", "d"): 0.0}
+        for with_z in (False, True):
+            papers = {k: _paper(title=f"Title {k}") for k in ("a", "b", "c", "d")}
+            if with_z:
+                papers["z"] = _paper(title=None)
+            ds = PDData(papers, name=f"no_def_chain_{with_z}", mode="inference")
+            out, _ = c_off.predict({"b": list(papers)}, ds, partial_supervision=ps_chain)
+            expected = (
+                {frozenset({"a", "b", "c", "d"}), frozenset({"z"})} if with_z else {frozenset({"a", "b", "c", "d"})}
+            )
+            assert {frozenset(v) for v in out.values()} == expected
+
+        papers_null_seed = {"a": _paper(title="Alpha"), "z": _paper(title=None)}
+        ds_null_seed = PDData(
+            papers_null_seed,
+            name="no_def_singleton_req_null",
+            mode="inference",
+            cluster_seeds={"a": {"a": "require"}, "z": {"z": "require"}},
+        )
+        out_null_seed, _ = c_off.predict({"b": ["a", "z"]}, ds_null_seed, partial_supervision={("a", "z"): 0.0})
+        assert {frozenset(v) for v in out_null_seed.values()} == {frozenset({"a", "z"})}
+
+        c_single = Clusterer(
+            FeaturizationInfo(),
+            _ConstantClassifier(0.05),
+            cluster_model=FastCluster(linkage="single", eps=0.5),
+            n_jobs=1,
+            use_default_constraints_as_supervision=False,
+        )
+        ds_single = PDData(
+            {k: _paper(title=f"Title {k}") for k in ("a", "b", "c")}, name="no_def_single", mode="inference"
+        )
+        out_single, _ = c_single.predict(
+            {"b": ["a", "b", "c"]},
+            ds_single,
+            partial_supervision={("a", "b"): LARGE_DISTANCE, ("a", "c"): 0.05, ("b", "c"): 0.05},
+        )
+        assert {frozenset(v) for v in out_single.values()} == {frozenset({"a", "c"}), frozenset({"b"})}
+
+    def test_dense_partial_supervision_refinement_scales_linearly_with_pairs(self):
+        # Astra round-20 #3: partitioning partial_supervision by predicted cluster once per block
+        # avoids O(num_clusters * |partial_supervision|) = O(N^3) blowup (~6s in refinement at n=640).
+        import time
+
+        n = 640
+        ids = [f"p{i:04d}" for i in range(n)]
+        ds = PDData({pid: _paper(title="Same Title") for pid in ids}, name="dense_ps_640", mode="inference")
+        ps = {
+            (ids[i], ids[j]): (0.05 if (i % 2 == 0 and j == i + 1) else 0.9) for i in range(n) for j in range(i + 1, n)
+        }
+        x, y = np.triu_indices(n, 1)
+        dists = np.where((x % 2 == 0) & (y == x + 1), 0.05, 0.9).astype(np.float16)
+        del x, y
+        clusterer = Clusterer(FeaturizationInfo(), _ConstantClassifier(0.9), n_jobs=1)
+        clusterer.set_params({"eps": 0.5})
+        t0 = time.perf_counter()
+        out, _ = clusterer.predict({"b": ids}, ds, dists={"b": dists}, partial_supervision=ps)
+        dt = time.perf_counter() - t0
+        assert len(out) == n // 2
+        assert dt < 4.5, f"dense partial_supervision refinement for n={n} took {dt:.2f}s"
