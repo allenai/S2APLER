@@ -165,7 +165,7 @@ class Predictor:
         # returned no clusters at all. Seeds that only disallow pairs keep the normal path, which
         # applies them as constraints. Multi-block seeded requests are partitioned per block so
         # single-block predict_incremental never merges across block boundaries.
-        if dataset.cluster_seeds_require:
+        if any(pid in dataset.papers for pid in dataset.cluster_seeds_require):
             if len(blocks) <= 1:
                 out = self.clusterer.predict_incremental(list(dataset.papers), dataset)
             else:

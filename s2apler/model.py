@@ -290,6 +290,39 @@ class _IdCorroborationMeta:
         return (diff_surname and (both_short or max_gap >= 3)) or (both_short and max_gap >= 5)
 
 
+def _exact_evidence_keys(paper: Paper) -> Set[Tuple[str, str]]:
+    """Exact work-evidence keys guaranteeing _shares_work_evidence(p1, p2) is True on overlap."""
+    keys: Set[Tuple[str, str]] = set()
+    if paper.doi:
+        keys.add(("doi", paper.doi))
+    if paper.pmid:
+        keys.add(("pmid", paper.pmid))
+    if paper.arxiv_id:
+        keys.add(("arxiv_id", paper.arxiv_id))
+    ab = paper.abstract_ngram_text
+    if ab and len(ab) >= 200:
+        keys.add(("abs200", ab[:200]))
+    if paper.source_uris:
+        for uri in paper.source_uris:
+            keys.add(("uri", uri))
+    return keys
+
+
+def _pub_exempt_keys(paper: Paper, base_evidence: Optional[Set[Tuple[str, str]]] = None) -> Set[Tuple[str, str]]:
+    """Exact keys guaranteeing _publisher_conflict(p1, p2) is False on overlap."""
+    keys = set(base_evidence) if base_evidence is not None else _exact_evidence_keys(paper)
+    if paper.title:
+        surname = _surname(paper)
+        if surname:
+            if not _short_title(paper):
+                keys.add(("reprint", f"{paper.title}\x00{surname}"))
+            else:
+                yr = _year(paper)
+                if yr > 0:
+                    keys.add(("reprint_yr", f"{paper.title}\x00{surname}\x00{yr}"))
+    return keys
+
+
 class _GroupConflictIndex:
     """Per-cluster O(1) conflict-screening index with lazy slots so inert singletons stay tiny."""
 
@@ -297,8 +330,10 @@ class _GroupConflictIndex:
         "size",
         "single_pid",
         "work_ids",
+        "common_evidence",
         "pub_by_key",
         "pub_sids",
+        "pub_common_exempt",
         "strict_pub_keys",
         "doi_by_suffix",
         "doi_meta",
@@ -314,8 +349,10 @@ class _GroupConflictIndex:
         self.size: int = 0
         self.single_pid: Optional[str] = None
         self.work_ids: Optional[Set[Tuple[str, str]]] = None
+        self.common_evidence: Optional[Set[Tuple[str, str]]] = None
         self.pub_by_key: Optional[Dict[str, List[str]]] = None
         self.pub_sids: Optional[Dict[str, Set[str]]] = None
+        self.pub_common_exempt: Optional[Dict[str, Optional[Set[Tuple[str, str]]]]] = None
         self.strict_pub_keys: Optional[Set[str]] = None
         self.doi_by_suffix: Optional[Dict[str, List[str]]] = None
         self.doi_meta: Optional[_IdCorroborationMeta] = None
@@ -337,8 +374,19 @@ class _GroupConflictIndex:
 
     def add(self, pid: str, dataset: PDData) -> None:
         paper = dataset.papers[pid]
-        self.single_pid = pid if self.size == 0 else None
+        was_empty = self.size == 0
+        self.single_pid = pid if was_empty else None
         self.size += 1
+        ev_keys: Optional[Set[Tuple[str, str]]] = None
+        if was_empty:
+            ev_keys = _exact_evidence_keys(paper)
+            if ev_keys:
+                self.common_evidence = ev_keys
+        elif self.common_evidence is not None:
+            ev_keys = _exact_evidence_keys(paper)
+            self.common_evidence &= ev_keys
+            if not self.common_evidence:
+                self.common_evidence = None
         if paper.doi or paper.pmid or paper.arxiv_id:
             if self.work_ids is None:
                 self.work_ids = set()
@@ -362,9 +410,20 @@ class _GroupConflictIndex:
                     if self.pub_by_key is None:
                         self.pub_by_key = {}
                         self.pub_sids = {}
+                        self.pub_common_exempt = {}
+                    assert self.pub_sids is not None and self.pub_common_exempt is not None
+                    is_new_pub = key not in self.pub_by_key
                     self.pub_by_key.setdefault(key, []).append(pid)
-                    assert self.pub_sids is not None
                     self.pub_sids.setdefault(key, set()).add(sid)
+                    if is_new_pub:
+                        pkeys = _pub_exempt_keys(paper, ev_keys)
+                        self.pub_common_exempt[key] = pkeys if pkeys else None
+                    else:
+                        cur_ex = self.pub_common_exempt[key]
+                        if cur_ex is not None:
+                            cur_ex &= _pub_exempt_keys(paper, ev_keys)
+                            if not cur_ex:
+                                self.pub_common_exempt[key] = None
                     if _is_strict_publisher(paper):
                         if self.strict_pub_keys is None:
                             self.strict_pub_keys = set()
@@ -400,6 +459,15 @@ class _GroupConflictIndex:
             bucket.add(pid, paper)
 
     def merge_from(self, other: "_GroupConflictIndex") -> None:
+        if self.size == 0:
+            self.common_evidence = set(other.common_evidence) if other.common_evidence else None
+        elif self.common_evidence is not None:
+            if other.common_evidence is not None:
+                self.common_evidence &= other.common_evidence
+                if not self.common_evidence:
+                    self.common_evidence = None
+            else:
+                self.common_evidence = None
         self.size += other.size
         self.single_pid = None
         if other.work_ids:
@@ -411,10 +479,29 @@ class _GroupConflictIndex:
             if self.pub_by_key is None:
                 self.pub_by_key = other.pub_by_key
                 self.pub_sids = other.pub_sids
+                self.pub_common_exempt = other.pub_common_exempt
             else:
-                assert self.pub_sids is not None and other.pub_sids is not None
+                assert (
+                    self.pub_sids is not None
+                    and other.pub_sids is not None
+                    and self.pub_common_exempt is not None
+                    and other.pub_common_exempt is not None
+                )
                 for key, pids in other.pub_by_key.items():
-                    self.pub_by_key.setdefault(key, []).extend(pids)
+                    if key not in self.pub_by_key:
+                        self.pub_by_key[key] = pids
+                        self.pub_common_exempt[key] = other.pub_common_exempt.get(key)
+                    else:
+                        self.pub_by_key[key].extend(pids)
+                        cur_ex = self.pub_common_exempt[key]
+                        oth_ex = other.pub_common_exempt.get(key)
+                        if cur_ex is not None:
+                            if oth_ex is not None:
+                                cur_ex &= oth_ex
+                                if not cur_ex:
+                                    self.pub_common_exempt[key] = None
+                            else:
+                                self.pub_common_exempt[key] = None
                 for key, sids in other.pub_sids.items():
                     self.pub_sids.setdefault(key, set()).update(sids)
         if other.strict_pub_keys:
@@ -484,6 +571,11 @@ class _GroupConflictIndex:
 
     def conflicts_with_paper(self, pid: str, dataset: PDData, *, ignore_cluster_seeds: bool = True) -> bool:
         paper = dataset.papers[pid]
+        ev_keys: Optional[Set[Tuple[str, str]]] = None
+        if self.common_evidence is not None:
+            ev_keys = _exact_evidence_keys(paper)
+            if not self.common_evidence.isdisjoint(ev_keys):
+                return False
         require = {} if ignore_cluster_seeds else dataset.cluster_seeds_require
         seed_pid = require.get(pid)
 
@@ -513,10 +605,14 @@ class _GroupConflictIndex:
                         or (self.strict_pub_keys is not None and key in self.strict_pub_keys)
                     )
                 ):
-                    assert self.pub_sids is not None
+                    assert self.pub_sids is not None and self.pub_common_exempt is not None
                     sids = self.pub_sids[key]
-                    if (len(sids) > 1 or sid not in sids) and _has_hit(self.pub_by_key[key]):
-                        return True
+                    if len(sids) > 1 or sid not in sids:
+                        pub_ex = self.pub_common_exempt.get(key)
+                        if pub_ex is not None and not pub_ex.isdisjoint(_pub_exempt_keys(paper, ev_keys)):
+                            pass
+                        elif _has_hit(self.pub_by_key[key]):
+                            return True
 
         dsuf = _doi_suffix(paper)
         if (
@@ -566,6 +662,8 @@ class _GroupConflictIndex:
             return False
         if a.size == 1 and a.single_pid is not None:
             return b.conflicts_with_paper(a.single_pid, dataset, ignore_cluster_seeds=ignore_cluster_seeds)
+        if a.common_evidence and b.common_evidence and not a.common_evidence.isdisjoint(b.common_evidence):
+            return False
 
         def _lists_conflict(list_a: List[str], list_b: List[str]) -> bool:
             return _cross_lists_conflict(list_a, list_b, dataset, ignore_cluster_seeds=ignore_cluster_seeds)
@@ -576,14 +674,22 @@ class _GroupConflictIndex:
             return True
 
         if a.pub_by_key and b.pub_by_key and (a.strict_pub_keys or b.strict_pub_keys):
-            assert a.pub_sids is not None and b.pub_sids is not None
+            assert (
+                a.pub_sids is not None
+                and b.pub_sids is not None
+                and a.pub_common_exempt is not None
+                and b.pub_common_exempt is not None
+            )
             for key in a.pub_by_key.keys() & b.pub_by_key.keys():
                 if (a.strict_pub_keys and key in a.strict_pub_keys) or (b.strict_pub_keys and key in b.strict_pub_keys):
                     sa, sb = a.pub_sids[key], b.pub_sids[key]
-                    if (len(sa) > 1 or len(sb) > 1 or sa != sb) and _lists_conflict(
-                        a.pub_by_key[key], b.pub_by_key[key]
-                    ):
-                        return True
+                    if len(sa) > 1 or len(sb) > 1 or sa != sb:
+                        ex_a = a.pub_common_exempt.get(key)
+                        ex_b = b.pub_common_exempt.get(key)
+                        if ex_a and ex_b and not ex_a.isdisjoint(ex_b):
+                            continue
+                        if _lists_conflict(a.pub_by_key[key], b.pub_by_key[key]):
+                            return True
 
         if (
             a.doi_by_suffix
@@ -3753,14 +3859,18 @@ class Clusterer:
         Dict: the predicted clusters
         """
         recluster_map = {}
-        cluster_seeds_require: Dict[str, Union[int, str]] = dict(dataset.cluster_seeds_require)
+        cluster_seeds_require: Dict[str, Union[int, str]] = {
+            pid: cid for pid, cid in dataset.cluster_seeds_require.items() if pid in dataset.papers
+        }
         if dataset.altered_cluster_papers is not None:
             altered_cluster_nums = set(
-                dataset.cluster_seeds_require[altered_paper_id] for altered_paper_id in dataset.altered_cluster_papers
+                cluster_seeds_require[altered_paper_id]
+                for altered_paper_id in dataset.altered_cluster_papers
+                if altered_paper_id in cluster_seeds_require
             )
             if len(altered_cluster_nums) > 0:
-                cluster_seeds_require_inverse: Dict[int, list] = {}
-                for papers_id, cluster_num in dataset.cluster_seeds_require.items():
+                cluster_seeds_require_inverse: Dict[Union[int, str], list] = {}
+                for papers_id, cluster_num in cluster_seeds_require.items():
                     if cluster_num not in cluster_seeds_require_inverse:
                         cluster_seeds_require_inverse[cluster_num] = []
                     cluster_seeds_require_inverse[cluster_num].append(papers_id)
@@ -3789,6 +3899,8 @@ class Clusterer:
         pred_cluster_sets: Dict[str, Set[str]] = defaultdict(set)
         singleton_papers = []
         for papers_id, cluster_id in dataset.cluster_seeds_require.items():
+            if papers_id not in dataset.papers:
+                continue
             key = f"{cluster_id}"
             pred_clusters[key].append(papers_id)
             pred_cluster_sets[key].add(papers_id)
@@ -3803,8 +3915,7 @@ class Clusterer:
                 if idx is None:
                     idx = _GroupConflictIndex()
                     subcluster_indices[subcluster_id] = idx
-                if seed_id in dataset.papers:
-                    idx.add(seed_id, dataset)
+                idx.add(seed_id, dataset)
         disallow_partners = (
             dataset._disallow_partners()
             if self.use_default_constraints_as_supervision and dataset.cluster_seeds_disallow

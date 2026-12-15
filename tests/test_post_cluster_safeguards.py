@@ -2422,20 +2422,42 @@ class TestReviewRegressionFixes:
         assert not any({"00", "31"}.issubset(g) for g in pred.values())
 
     def test_predict_incremental_ignores_missing_seed_endpoint_when_building_conflict_index(self):
-        # Astra round-16 #1: a single-block TIMO / predict_incremental call with a require seed
-        # referencing a paper ID absent from dataset.papers must not crash with KeyError.
+        # Astra round-16 #1 & round-17 #3: a single-block TIMO / predict_incremental call with a
+        # require seed referencing an absent paper ID must not crash (with or without unassigned
+        # papers) and must not emit the absent ID in predictions.
         from s2apler.timo.interface import Instance, Predictor, PredictorConfig
 
         pr = object.__new__(Predictor)
         pr._config = PredictorConfig()
         pr.clusterer = Clusterer(FeaturizationInfo(), _ConstantClassifier(0.9), n_jobs=1)
-        res = pr.predict_one(
+
+        res_single = pr.predict_one(
             Instance(
                 papers={"a": {"sourced_paper_id": "a", "block": "a", "title": "Title"}},
                 cluster_seeds={"a": {"missing": "require"}},
             )
         )
-        assert any("a" in members for members in res.prediction.values())
+        assert {frozenset(m) for m in res_single.prediction.values()} == {frozenset({"a"})}
+
+        res_unassigned = pr.predict_one(
+            Instance(
+                papers={
+                    k: {"sourced_paper_id": k, "block": "b", "title": "Title", "doi": "10.1234/test"} for k in "ab"
+                },
+                cluster_seeds={"a": {"missing": "require"}},
+            )
+        )
+        assert {frozenset(m) for m in res_unassigned.prediction.values()} == {frozenset({"a", "b"})}
+
+        res_all_missing = pr.predict_one(
+            Instance(
+                papers={
+                    k: {"sourced_paper_id": k, "block": "b", "title": "Title", "doi": "10.1234/test"} for k in "ab"
+                },
+                cluster_seeds={"missing1": {"missing2": "require"}},
+            )
+        )
+        assert {frozenset(m) for m in res_all_missing.prediction.values()} == {frozenset({"a", "b"})}
 
     def test_titled_cannot_link_cartesian_propagation_chunks_offsets(self):
         # Astra round-16 #2: two large titled require components separated by a disallow edge must
@@ -2472,10 +2494,11 @@ class TestReviewRegressionFixes:
         assert peak < 35 * 1024 * 1024, f"titled cannot-link propagation peaked at {peak / (1024 * 1024):.1f} MiB"
 
     def test_string_and_malformed_years_do_not_crash_conflict_screening(self):
-        # Astra round-16 #3: direct PDData callers may supply numeric string or malformed year values.
+        # Astra round-16 #3 & round-17 #2: direct PDData callers may supply numeric string,
+        # non-finite float, or malformed year values.
         clusterer = Clusterer(FeaturizationInfo(), _ConstantClassifier(0.9), n_jobs=1)
         clusterer.set_params({"eps": 0.5})
-        for raw_year in ("2020", " 2020 ", 2020.0, "unknown", True, None):
+        for raw_year in ("2020", " 2020 ", 2020.0, float("inf"), float("-inf"), float("nan"), "unknown", True, None):
             ds = PDData(
                 {k: dict(title="Sample Title", authors=[], block="b", year=raw_year, doi="10.1234/test") for k in "ab"},
                 name="raw_year_variants",
@@ -2483,3 +2506,35 @@ class TestReviewRegressionFixes:
             )
             pred, _ = clusterer.predict(ds.get_blocks(), ds)
             assert {frozenset(g) for g in pred.values()} == {frozenset({"a", "b"})}
+
+    def test_incremental_publisher_screening_stays_linear_with_shared_uri_evidence(self):
+        # Astra round-17 #1: 2,000 publisher records sharing a source_uri in predict_incremental
+        # must short-circuit via common evidence in O(N) instead of O(N^2) conflict scans (~4.4s).
+        import time
+
+        n = 2000
+        for with_grobid_seed in (False, True):
+            papers: dict[str, dict] = {}
+            if with_grobid_seed:
+                papers["seed"] = _paper(title="Editorial", source="Grobid", pdf_hash="h")
+                seeds = {"seed": {"0": "require"}}
+                count = n - 1
+            else:
+                seeds = {"0": {"1": "require"}}
+                count = n
+            for i in range(count):
+                papers[str(i)] = _paper(
+                    title="Editorial",
+                    source="UChicago",
+                    source_id=str(i),
+                    source_uris=["https://journal.org/editorial"],
+                    pdf_hash="h" if with_grobid_seed else None,
+                )
+            ds = PDData(papers, name=f"inc_uri_linear_{with_grobid_seed}", mode="inference", cluster_seeds=seeds)
+            clusterer = Clusterer(FeaturizationInfo(), _ConstantClassifier(0.9), n_jobs=1)
+            clusterer.set_params({"eps": 0.5})
+            t0 = time.perf_counter()
+            out = clusterer.predict_incremental(list(ds.papers), ds)
+            dt = time.perf_counter() - t0
+            assert len(out) == 1 and len(next(iter(out.values()))) == n
+            assert dt < 1.0, f"incremental shared-URI screening took {dt:.2f}s (grobid_seed={with_grobid_seed})"

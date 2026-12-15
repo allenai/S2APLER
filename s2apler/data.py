@@ -298,7 +298,7 @@ def _year(paper: "Paper") -> int:
     if not isinstance(y, int):
         try:
             y = int(y)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return 0
     return y if 1800 <= y <= 2100 else 0
 
