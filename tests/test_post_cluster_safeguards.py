@@ -1921,3 +1921,80 @@ class TestReviewRegressionFixes:
                 ds = PDData(papers, cluster_seeds=seeds, name=f"ml_vs_pdf_{c_title}_{mode}", mode="inference")
                 pred, _ = clusterer.predict({"b": ["a", "b", "c"]}, ds, partial_supervision=psup)
                 assert {frozenset(g) for g in pred.values()} == {frozenset({"a"}), frozenset({"b", "c"})}
+
+    def test_titleless_paper_preserves_transitive_must_links_between_titled_papers(self):
+        # Astra round-10 #1: a(titled) - b(titleless) - c(titled) with explicit must-links must
+        # merge all three even during the null-title attachment pass.
+        clusterer = Clusterer(
+            FeaturizationInfo(),
+            _ConstantClassifier(0.9),
+            n_jobs=1,
+            use_default_constraints_as_supervision=True,
+        )
+        clusterer.set_params({"eps": 0.5})
+        for mode in ("both_ps0", "req_and_ps0"):
+            papers = {"a": _paper(title="Alpha"), "b": _paper(title=None), "c": _paper(title="Charlie")}
+            seeds = {"a": {"b": "require"}} if mode == "req_and_ps0" else None
+            psup: dict[tuple[str, str], int | float] = (
+                {("a", "b"): 0.0, ("b", "c"): 0.0} if mode == "both_ps0" else {("b", "c"): 0.0}
+            )
+            ds = PDData(papers, cluster_seeds=seeds, name=f"trans_ml_{mode}", mode="inference")
+            pred, _ = clusterer.predict({"b": ["a", "b", "c"]}, ds, partial_supervision=psup)
+            assert {frozenset(g) for g in pred.values()} == {frozenset({"a", "b", "c"})}
+
+    def test_cannot_link_propagation_between_large_require_components_uses_linear_memory(self):
+        # Astra round-10 #2: two 512-paper titleless require components with 1 disallow edge must
+        # stay compact at component granularity instead of materializing 262k paper pairs (~50 MiB).
+        import tracemalloc
+
+        total = 1024
+        half = total // 2
+        papers = {f"p{i}": _paper(title=None) for i in range(total)}
+        seeds = {
+            "p0": {f"p{i}": "require" for i in range(1, half)} | {f"p{half}": "disallow"},
+            f"p{half}": {f"p{i}": "require" for i in range(half + 1, total)},
+        }
+        ds = PDData(papers, cluster_seeds=seeds, name="compact_cannot_comp", mode="inference")
+        clusterer = Clusterer(
+            FeaturizationInfo(),
+            _ConstantClassifier(0.9),
+            n_jobs=1,
+            use_default_constraints_as_supervision=True,
+        )
+        clusterer.set_params({"eps": 0.5})
+        tracemalloc.start()
+        try:
+            pred, _ = clusterer.predict({"b": list(papers)}, ds)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        assert len(pred) == 2
+        assert peak < 5 * 1024 * 1024, f"component cannot-link propagation peaked at {peak / (1024 * 1024):.1f} MiB"
+
+    def test_skewed_large_pmid_root_plus_singletons_on_shared_pdf_uses_linear_memory(self):
+        # Astra round-10 #3: 1,024 titleless Sage records sharing one PMID plus 128 singletons on
+        # one PDF must not expand the 1,024-paper intra-root triangle (~27 MiB).
+        import tracemalloc
+
+        big_n, small_n = 1024, 128
+        papers = {}
+        for i in range(big_n):
+            papers[f"b{i}"] = _paper(title=None, source="Sage", source_id=f"sb_{i}", pmid="1", pdf_hash="h")
+        for i in range(small_n):
+            papers[f"s{i}"] = _paper(title=None, source="Sage", source_id=f"ss_{i}", pdf_hash="h")
+        ds = PDData(papers, name="skewed_pmid_pdf_mem", mode="inference")
+        clusterer = Clusterer(
+            FeaturizationInfo(),
+            _ConstantClassifier(0.9),
+            n_jobs=1,
+            use_default_constraints_as_supervision=True,
+        )
+        clusterer.set_params({"eps": 0.5})
+        tracemalloc.start()
+        try:
+            pred, _ = clusterer.predict({"b": list(papers)}, ds)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        assert len(pred) == 1 + small_n
+        assert peak < 6 * 1024 * 1024, f"skewed PDF join peaked at {peak / (1024 * 1024):.1f} MiB"
