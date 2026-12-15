@@ -1096,7 +1096,7 @@ class TestReviewRegressionFixes:
         res = _cluster_conflict_mask(pids, dataset, {})
         elapsed = time.perf_counter() - t0
         assert res is not None
-        assert int(res[2].sum()) == n * (n - 1) // 2
+        assert int(res.sum()) == n * (n - 1) // 2
         assert elapsed < 2.0, f"conflict screening took {elapsed:.2f}s for {n} boilerplate records"
 
     def test_refinement_never_splits_zero_distance_partial_supervision_pair(self):
@@ -2196,3 +2196,80 @@ class TestReviewRegressionFixes:
         assert {frozenset(g) for g in pred.values()} == {frozenset({x, y}) for x, y in zip(a, b)}
         assert peak < 25 * 1024 * 1024, f"mixed require groups peaked at {peak / (1024 * 1024):.1f} MiB"
         assert dt < 5.0, f"mixed require groups took {dt:.2f}s"
+
+    def test_large_average_linkage_groups_do_not_dilute_distinct_require_or_disallow_seeds(self):
+        # Astra round-13 #1: a single LARGE_DISTANCE=10000 pair between two 160-paper cohesive groups
+        # dilutes below eps=0.5 under average linkage (10000 / 25600 = 0.39); refinement must enforce
+        # hard seed separation and preserve required titleless attachments.
+        n = 160
+        papers_req = {f"{k}{i}": _paper(doi="10.1000/" + k) for k in "ab" for i in range(n)}
+        papers_req.update(x=_paper(title=None), y=_paper(title=None))
+        ds_req = PDData(
+            papers_req,
+            name="diluted_require",
+            mode="inference",
+            cluster_seeds={"a0": {"x": "require"}, "b0": {"y": "require"}},
+        )
+        clusterer = Clusterer(FeaturizationInfo(), _ConstantClassifier(0.1), n_jobs=1)
+        clusterer.set_params({"eps": 0.5})
+        pred_req, _ = clusterer.predict(ds_req.get_blocks(), ds_req)
+        assert sorted(len(g) for g in pred_req.values()) == [n + 1, n + 1]
+
+        papers_dis = {f"{k}{i}": _paper(doi="10.1000/" + k) for k in "ab" for i in range(n)}
+        ds_dis = PDData(
+            papers_dis,
+            name="diluted_disallow",
+            mode="inference",
+            cluster_seeds={"a0": {"b0": "disallow"}},
+        )
+        pred_dis, _ = clusterer.predict(ds_dis.get_blocks(), ds_dis)
+        assert sorted(len(g) for g in pred_dis.values()) == [n, n]
+
+    def test_single_multi_titled_component_keeps_conflict_projection_vectorized(self):
+        # Astra round-13 #2: adding one multi-titled component must not degrade 800 single-titled
+        # mixed components from vectorized projection (~0.5s) to per-pair Python loops (~5s).
+        import time
+
+        n = 800
+        papers = {f"a{i}": _paper(source="Grobid", pdf_hash="h") for i in range(n)}
+        papers.update({f"x{i}": _paper(title=None, source="Springer", source_id=str(i)) for i in range(n)})
+        papers["z"] = _paper(source="Grobid", pdf_hash="h")
+        seeds = {f"a{i}": {f"x{i}": "require"} for i in range(n)}
+        seeds["a0"]["z"] = "require"
+        ds = PDData(papers, cluster_seeds=seeds, name="multi_titled_proj_perf", mode="inference")
+        clusterer = Clusterer(FeaturizationInfo(), _ConstantClassifier(0.9), n_jobs=1, dont_merge_cluster_seeds=False)
+        clusterer.set_params({"eps": 0.5})
+        t0 = time.perf_counter()
+        pred, _ = clusterer.predict(ds.get_blocks(), ds)
+        dt = time.perf_counter() - t0
+        assert len(pred) == n
+        assert dt < 3.0, f"multi-titled conflict projection took {dt:.2f}s"
+
+    def test_titled_conflict_screening_uses_bounded_memory_on_large_shared_pdf_cluster(self):
+        # Astra round-13 #3: screening a 2,048-paper cluster with 2 Springer records and 2,046 Grobid
+        # records sharing long abstracts must stay bounded (~7 MiB) instead of materializing full
+        # triangle indices and abstract arrays (~229 MiB).
+        import tracemalloc
+
+        n = 2048
+        papers = {
+            str(i): _paper(
+                title="Editorial",
+                source="Springer" if i < 2 else "Grobid",
+                source_id=str(i),
+                abstract=f"token{i} " + " ".join(f"word{j}" for j in range(40)) + f" token{i}",
+                pdf_hash="h",
+            )
+            for i in range(n)
+        }
+        ds = PDData(papers, name="titled_screen_bounded_mem", mode="inference")
+        clusterer = Clusterer(FeaturizationInfo(), _ConstantClassifier(0.9), n_jobs=1)
+        clusterer.set_params({"eps": 0.5})
+        tracemalloc.start()
+        try:
+            pred, _ = clusterer.predict(ds.get_blocks(), ds)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        assert len(pred) == 1
+        assert peak < 20 * 1024 * 1024, f"titled conflict screening peaked at {peak / (1024 * 1024):.1f} MiB"
