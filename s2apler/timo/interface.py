@@ -152,20 +152,77 @@ class Predictor:
         Should produce a single Prediction for the provided Instance.
         Leverage your underlying model to perform this inference.
         """
+        raw = instance.dict()
         dataset = PDData(
-            instance.dict()["papers"],
-            cluster_seeds=instance.dict()["cluster_seeds"],
+            dict(raw["papers"]),
+            cluster_seeds=raw["cluster_seeds"],
             name="test_dataset",
             mode="inference",
             n_jobs=self._config.n_jobs,
         )
+        blocks = dataset.get_blocks()
         # Incremental mode extends the clusters that "require" seeds define; without any, it
         # returned no clusters at all. Seeds that only disallow pairs keep the normal path, which
-        # applies them as constraints.
+        # applies them as constraints. Multi-block seeded requests are partitioned per block so
+        # single-block predict_incremental never merges across block boundaries.
         if dataset.cluster_seeds_require:
-            out = self.clusterer.predict_incremental(list(dataset.papers), dataset)
+            if len(blocks) <= 1:
+                out = self.clusterer.predict_incremental(list(dataset.papers), dataset)
+            else:
+                # Partition by block so intra-block seeds never merge across unrelated blocks;
+                # if an explicit require seed connects two blocks, keep those linked blocks together.
+                block_parent = {bk: bk for bk in blocks}
+
+                def _bfind(bk: str) -> str:
+                    while block_parent[bk] != bk:
+                        block_parent[bk] = block_parent[block_parent[bk]]
+                        bk = block_parent[bk]
+                    return bk
+
+                seed_to_blocks: Dict[int, List[str]] = {}
+                for pid, cid in dataset.cluster_seeds_require.items():
+                    bk = dataset.paper_to_block.get(pid)
+                    if bk in block_parent:
+                        seed_to_blocks.setdefault(cid, []).append(bk)
+                for bks in seed_to_blocks.values():
+                    r0 = _bfind(bks[0])
+                    for other_bk in bks[1:]:
+                        r1 = _bfind(other_bk)
+                        if r1 != r0:
+                            block_parent[r1] = r0
+
+                grouped_blocks: Dict[str, List[str]] = {}
+                for bk in blocks:
+                    grouped_blocks.setdefault(_bfind(bk), []).append(bk)
+
+                out = {}
+                raw_seeds = raw["cluster_seeds"] or {}
+                for group_root, bks in grouped_blocks.items():
+                    group_pids = [pid for bk in bks for pid in blocks[bk]]
+                    if not any(pid in dataset.cluster_seeds_require for pid in group_pids):
+                        for bk in bks:
+                            out.update(self.clusterer.predict({bk: blocks[bk]}, dataset)[0])
+                        continue
+                    group_set = set(group_pids)
+                    group_seeds = {
+                        pid_a: {pid_b: val for pid_b, val in targets.items() if pid_b in group_set}
+                        for pid_a, targets in raw_seeds.items()
+                        if pid_a in group_set
+                    }
+                    group_seeds = {k: v for k, v in group_seeds.items() if v}
+                    group_papers = {pid: raw["papers"][pid] for pid in group_pids}
+                    group_ds = PDData(
+                        group_papers,
+                        cluster_seeds=group_seeds or None,
+                        name="test_dataset",
+                        mode="inference",
+                        n_jobs=self._config.n_jobs,
+                    )
+                    group_out = self.clusterer.predict_incremental(group_pids, group_ds)
+                    for cid, pids in group_out.items():
+                        out[f"{group_root}_{cid}"] = pids
         else:
-            out = self.clusterer.predict(dataset.get_blocks(), dataset)[0]
+            out = self.clusterer.predict(blocks, dataset)[0]
         return Prediction(prediction=out)
 
     def predict_batch(self, instances: List[Instance]) -> List[Prediction]:

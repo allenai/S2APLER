@@ -850,7 +850,7 @@ class PDData:
                         author_info_full_name=None,
                         author_info_first_letters=None,
                     )
-                    for author in paper["authors"]
+                    for author in (paper.get("authors") or [])
                 ],
                 venue=paper.get("venue", None),
                 journal_name=paper.get("journal_name", None),
@@ -892,19 +892,37 @@ class PDData:
         self.cluster_seeds_require = {}
         self.max_seed_cluster_id = None
         if cluster_seeds_dict is not None:
-            cluster_num = 0
+            require_parent: Dict[str, str] = {}
+            require_order: List[str] = []
+
+            def _req_find(pid: str) -> str:
+                while require_parent[pid] != pid:
+                    require_parent[pid] = require_parent[require_parent[pid]]
+                    pid = require_parent[pid]
+                return pid
+
             for paper_id_a, values in cluster_seeds_dict.items():
-                root_added = False
                 for paper_id_b, constraint_string in values.items():
                     if constraint_string == "disallow":
                         self.cluster_seeds_disallow.add((paper_id_a, paper_id_b))
                     elif constraint_string == "require":
-                        if not root_added:
-                            self.cluster_seeds_require[paper_id_a] = cluster_num
-                            root_added = True
-                        self.cluster_seeds_require[paper_id_b] = cluster_num
-                cluster_num += 1
-            self.max_seed_cluster_id = cluster_num
+                        for pid in (paper_id_a, paper_id_b):
+                            if pid not in require_parent:
+                                require_parent[pid] = pid
+                                require_order.append(pid)
+                        ra, rb = _req_find(paper_id_a), _req_find(paper_id_b)
+                        if ra != rb:
+                            require_parent[rb] = ra
+
+            root_to_cluster: Dict[str, int] = {}
+            for pid in require_order:
+                root = _req_find(pid)
+                cid = root_to_cluster.get(root)
+                if cid is None:
+                    cid = len(root_to_cluster)
+                    root_to_cluster[root] = cid
+                self.cluster_seeds_require[pid] = cid
+            self.max_seed_cluster_id = len(root_to_cluster)
         logger.debug("loaded cluster seeds")
         self.num_clusters_for_block_size = num_clusters_for_block_size
         self.train_ratio = train_ratio

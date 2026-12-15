@@ -1316,3 +1316,160 @@ class TestReviewRegressionFixes:
         assert len(out) == 1
         assert len(next(iter(out.values()))) == n
         assert elapsed < 1.0, f"predict_incremental on {n} records took {elapsed:.2f}s"
+
+    def test_pdf_reattachment_respects_explicit_partial_supervision_separation(self):
+        # Astra round-4 #1: partial_supervision keeps (a, b) together and separates b from c/d;
+        # blocked PDF reattachment must not move b into c's cluster.
+        papers = {
+            "a": _paper(title="Shared Title", authors=[], year=2020),
+            "b": _paper(title="Shared Title", authors=[], year=2020, source="Grobid", pdf_hash="h"),
+            "c": _paper(
+                title="Shared Title",
+                authors=[("Alice", "Smith")],
+                year=2020,
+                source="Sage",
+                pmid="101",
+                pdf_hash="h",
+            ),
+            "d": _paper(
+                title="Shared Title",
+                authors=[("Bob", "Jones")],
+                year=2020,
+                source="Grobid",
+                pmid="102",
+                pdf_hash="h",
+            ),
+        }
+        dataset = PDData(
+            papers,
+            name="pdf_reattach_sep",
+            mode="inference",
+            cluster_seeds={"a": {"c": "disallow", "d": "disallow"}},
+        )
+        clusterer = Clusterer(
+            FeaturizationInfo(),
+            _ConstantClassifier(0.8),
+            n_jobs=1,
+            use_default_constraints_as_supervision=True,
+        )
+        clusterer.set_params({"eps": 0.5})
+        preds, _ = clusterer.predict(
+            dataset.get_blocks(),
+            dataset,
+            partial_supervision={
+                ("a", "b"): 0.1,
+                ("b", "c"): LARGE_DISTANCE,
+                ("b", "d"): LARGE_DISTANCE,
+                ("c", "d"): 0.9,
+            },
+        )
+        groups = {frozenset(g) for g in preds.values()}
+        assert frozenset({"a", "b"}) in groups
+        assert not any({"b", "c"}.issubset(g) for g in groups)
+
+    def test_fragmented_publisher_singletons_sharing_pdf_do_not_blow_up_time_or_memory(self):
+        # Astra round-4 #2: 1,200 Sage singletons titled "Conference Abstracts" with distinct
+        # source_ids and one shared pdf_hash used to take 15.36s / 116.7 MB in pdf_conflict_cache.
+        n = 1200
+        papers = {
+            f"p{i:04d}": _paper(
+                title="Conference Abstracts",
+                authors=[],
+                year=2020,
+                source="Sage",
+                source_id=f"sage_{i}",
+                pdf_hash="shared_conf_pdf",
+            )
+            for i in range(n)
+        }
+        dataset = PDData(papers, name="frag_pub_pdf", mode="inference")
+        pids = sorted(papers)
+        t0 = time.perf_counter()
+        joined = _join_clusters_by_ids(pids, list(range(n)), dataset, first_null_label=n, join_titled=True)
+        elapsed = time.perf_counter() - t0
+        assert len(set(joined)) == n
+        assert elapsed < 2.0, f"fragmented publisher PDF join took {elapsed:.2f}s for {n} records"
+
+    def test_overlapping_require_seeds_form_connected_component(self):
+        # Repo audit #1: {"a":{"b":"require"}, "b":{"c":"require"}} must keep a, b, c in one seed cluster.
+        papers = {k: _paper(title="Identical Title", authors=[("A", "Smith")], year=2020) for k in ("a", "b", "c")}
+        dataset = PDData(
+            papers,
+            name="overlap_req",
+            mode="inference",
+            cluster_seeds={"a": {"b": "require"}, "b": {"c": "require"}},
+        )
+        assert dataset.cluster_seeds_require["a"] == dataset.cluster_seeds_require["b"]
+        assert dataset.cluster_seeds_require["b"] == dataset.cluster_seeds_require["c"]
+        assert dataset.max_seed_cluster_id == 1
+
+    def test_null_authors_in_timo_instance_does_not_crash(self):
+        # Repo audit #3: TIMO Paper allows authors=None; PDData must accept it without TypeError.
+        from s2apler.timo.interface import Instance
+
+        inst = Instance(papers={"a": {"sourced_paper_id": "a", "title": "Example", "authors": None}})
+        dataset = PDData(dict(inst.dict()["papers"]), name="null_authors", mode="inference")
+        assert dataset.papers["a"].authors == []
+
+    @pytest.mark.skipif(not os.path.exists("data/prod_model.pickle"), reason="needs the tracked production model")
+    def test_timo_incremental_mode_respects_block_boundaries(self):
+        # Repo audit #2: adding an intra-block require seed in block x must not merge block y into x.
+        from s2apler.timo.interface import Instance, Predictor, PredictorConfig
+
+        predictor = Predictor(PredictorConfig(n_jobs=1), "data")
+        base_paper = {
+            "title": "Deep learning for image restoration",
+            "authors": [{"author_info_first": "John", "author_info_last": "Smith"}],
+            "year": 2021,
+        }
+        inst = Instance(
+            papers={
+                "a": {"sourced_paper_id": "a", "block": "x", **base_paper},
+                "b": {"sourced_paper_id": "b", "block": "x", **base_paper},
+                "c": {"sourced_paper_id": "c", "block": "y", **base_paper},
+            },
+            cluster_seeds={"a": {"b": "require"}},
+        )
+        out = predictor.predict_one(inst).prediction
+        assert {frozenset(g) for g in out.values()} == {frozenset({"a", "b"}), frozenset({"c"})}
+
+    def test_concurrent_python_featurization_is_thread_safe(self):
+        # Repo audit #4: concurrent backend="python" calls with colliding paper IDs must not race
+        # on module global_dataset.
+        import threading
+        from s2apler.featurizer import many_pairs_featurize
+
+        ds_a = PDData(
+            {
+                "a": _paper(title="Paper One", authors=[("A", "Smith")], year=2020),
+                "b": _paper(title="Paper One", authors=[("A", "Smith")], year=2020),
+            },
+            name="ds_a",
+            mode="inference",
+        )
+        ds_b = PDData(
+            {
+                "a": _paper(title="Paper One", authors=[("A", "Smith")], year=2020),
+                "b": _paper(title="Paper One", authors=[("A", "Smith")], year=2025),
+            },
+            name="ds_b",
+            mode="inference",
+        )
+        fi = FeaturizationInfo(features_to_use=["year_diff"])
+        results: dict[str, float] = {}
+        barrier = threading.Barrier(2)
+
+        def _worker(tag: str, ds: PDData):
+            barrier.wait()
+            for _ in range(20):
+                feats, _ = many_pairs_featurize([("a", "b", 0)], ds, fi, n_jobs=1, backend="python")
+                results[tag] = float(feats[0, 0])
+
+        t1 = threading.Thread(target=_worker, args=("a", ds_a))
+        t2 = threading.Thread(target=_worker, args=("b", ds_b))
+        t1.start()
+        t2.start()
+        t1.join()
+        t2.join()
+        assert results["a"] == 0.0
+        assert results["b"] == 5.0
