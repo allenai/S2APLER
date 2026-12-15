@@ -2349,3 +2349,74 @@ class TestReviewRegressionFixes:
         pred = {frozenset(g) for g in clusterer.predict(ds.get_blocks(), ds)[0].values()}
         assert len(pred) == 2
         assert not any({"a", "c"}.issubset(g) for g in pred)
+
+    def test_bidirectional_partial_supervision_respects_block_order_precedence(self):
+        # Astra round-15 #1: when both (a, b) and (b, a) appear in partial_supervision, block-order
+        # precedence (matching _supervision_by_block / test_distance_matrices) must win in post-processing too.
+        ds = PDData({k: _paper(title="Sample Title") for k in "ab"}, name="bidir_ps_prec", mode="inference")
+        clusterer = Clusterer(FeaturizationInfo(), _ConstantClassifier(0.9), n_jobs=1)
+        clusterer.set_params({"eps": 0.5})
+
+        pred_same, _ = clusterer.predict(
+            ds.get_blocks(), ds, partial_supervision={("a", "b"): 0.0, ("b", "a"): 10000.0}
+        )
+        assert {frozenset(g) for g in pred_same.values()} == {frozenset({"a", "b"})}
+
+        pred_diff, _ = clusterer.predict(ds.get_blocks(), ds, partial_supervision={("a", "b"): 0.9, ("b", "a"): 0.0})
+        assert {frozenset(g) for g in pred_diff.values()} == {frozenset({"a"}), frozenset({"b"})}
+
+    def test_large_shared_abstract_prefix_bucket_in_refinement_chunks_offsets(self):
+        # Astra round-15 #2: a 1,500-paper shared-abstract bucket inside a conflicting cluster must
+        # chunk offset construction rather than allocating unchunked triu_indices (~134 MiB at 2048).
+        import tracemalloc
+
+        n = 1500
+        shared_abs = " ".join(f"word{j}" for j in range(50))
+        papers = {
+            str(i): _paper(
+                title="Editorial",
+                source="Springer",
+                source_id=str(i),
+                pdf_hash="h",
+                abstract=shared_abs if i else None,
+            )
+            for i in range(n)
+        }
+        ds = PDData(papers, name="abs_bucket_chunked_mem", mode="inference")
+        clusterer = Clusterer(FeaturizationInfo(), _ConstantClassifier(0.9), n_jobs=1)
+        clusterer.set_params({"eps": 0.5})
+        tracemalloc.start()
+        try:
+            pred, _ = clusterer.predict(ds.get_blocks(), ds)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        assert len(pred) == 2
+        assert peak < 30 * 1024 * 1024, f"shared-abstract refinement peaked at {peak / (1024 * 1024):.1f} MiB"
+
+    def test_weighted_linkage_refinement_respects_hard_disallow_seed(self):
+        # Astra round-15 #3: weighted linkage repeatedly halves pairwise penalties on sequential merges
+        # (2^30 dilution); refinement must fall back to non-dilutable average linkage.
+        from itertools import combinations
+        from s2apler.model import FastCluster
+
+        ids = [f"{i:02d}" for i in range(32)]
+        ds = PDData(
+            {pid: _paper(title="Sample Title") for pid in ids},
+            name="weighted_linkage_disallow",
+            mode="inference",
+            cluster_seeds={"00": {"31": "disallow"}},
+        )
+        psup: dict[tuple[str, str], int | float] = {
+            (a, b): int(b) / 100.0 for a, b in combinations(ids, 2) if (a, b) != ("00", "31")
+        }
+        clusterer = Clusterer(
+            FeaturizationInfo(),
+            _ConstantClassifier(0.9),
+            cluster_model=FastCluster(linkage="weighted"),
+            n_jobs=1,
+        )
+        clusterer.set_params({"eps": 0.5})
+        pred, _ = clusterer.predict(ds.get_blocks(), ds, partial_supervision=psup)
+        assert sorted(len(g) for g in pred.values()) == [1, 31]
+        assert not any({"00", "31"}.issubset(g) for g in pred.values())

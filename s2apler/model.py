@@ -930,6 +930,8 @@ def _join_clusters_by_ids(
     parent = {label: label for label in labels}
     # A pair the cluster seeds disallow never joins, even through a shared identifier, so a
     # split pinned by a seed stays split. Only seeds between papers of this block matter.
+    if partial_supervision:
+        partial_supervision = _canonical_block_supervision(paper_ids, partial_supervision)
     label_of = dict(zip(paper_ids, labels))
     partners: Dict[str, List[str]] = {}
     if dataset.cluster_seeds_disallow:
@@ -2094,6 +2096,70 @@ def _cross_lists_conflict(
     return False
 
 
+def _canonical_block_supervision(
+    block_paper_ids: List[str],
+    partial_supervision: Optional[Dict[Tuple[str, str], Union[int, float]]],
+) -> Dict[Tuple[str, str], Union[int, float]]:
+    """Resolve bidirectional partial_supervision entries for one block in block-order precedence."""
+    if not partial_supervision:
+        return {}
+    pos = {pid: idx for idx, pid in enumerate(block_paper_ids)}
+    resolved: Dict[Tuple[str, str], Union[int, float]] = {}
+    for in_block_order in (False, True):
+        for (pa, pb), val in partial_supervision.items():
+            ia = pos.get(pa)
+            ib = pos.get(pb)
+            if ia is None or ib is None or ia == ib or (ia < ib) != in_block_order:
+                continue
+            key = (pa, pb) if ia < ib else (pb, pa)
+            resolved[key] = val
+    return resolved
+
+
+def _partition_block_supervision(
+    block_keys: List[Any],
+    titled_blocks: Dict[Any, List[str]],
+    null_blocks: Dict[Any, List[str]],
+    partial_supervision: Optional[Dict[Tuple[str, str], Union[int, float]]],
+) -> Dict[Any, Dict[Tuple[str, str], Union[int, float]]]:
+    """Partition and canonicalize partial_supervision across blocks in O(|blocks| + |ps|)."""
+    if not partial_supervision:
+        return {}
+    places: Dict[str, List[Tuple[Any, int]]] = defaultdict(list)
+    for bkey in block_keys:
+        idx = 0
+        for pid in titled_blocks.get(bkey, ()):
+            places[pid].append((bkey, idx))
+            idx += 1
+        for pid in null_blocks.get(bkey, ()):
+            places[pid].append((bkey, idx))
+            idx += 1
+    out: Dict[Any, Dict[Tuple[str, str], Union[int, float]]] = defaultdict(dict)
+    for in_block_order in (False, True):
+        for (pa, pb), val in partial_supervision.items():
+            for bkey, ia in places.get(pa, ()):
+                for obkey, ib in places.get(pb, ()):
+                    if obkey != bkey or ia == ib or (ia < ib) != in_block_order:
+                        continue
+                    key = (pa, pb) if ia < ib else (pb, pa)
+                    out[bkey][key] = val
+    return out
+
+
+def _bucket_condensed_offset_chunks(bucket: List[int], m: int, chunk_pairs: int = 65_536) -> Iterator[np.ndarray]:
+    """Yield condensed offsets for all pairs inside a sorted local-index bucket in bounded chunks."""
+    k = len(bucket)
+    if k < 2:
+        return
+    arr = np.asarray(bucket, dtype=np.int64)
+    if k * (k - 1) // 2 <= chunk_pairs:
+        bi, bj = np.triu_indices(k, k=1)
+        yield condensed_offsets(arr[bi], arr[bj], m)
+        return
+    for bi, bj, _ in _condensed_pair_chunks(k, chunk_pairs):
+        yield condensed_offsets(arr[bi], arr[bj], m)
+
+
 def _condensed_offsets_to_pairs(offsets: np.ndarray, m: int) -> Tuple[np.ndarray, np.ndarray]:
     """Invert condensed_offsets for a subset of offsets without materializing triu_indices(m, k=1)."""
     if len(offsets) == 0:
@@ -2214,9 +2280,8 @@ def _augmented_cluster_conflict_mask(
             return None
         for local_idxs in cids_all.values():
             if len(local_idxs) > 1:
-                arr = np.asarray(local_idxs, dtype=np.int64)
-                bi, bj = np.triu_indices(len(arr), k=1)
-                conflict_mask[condensed_offsets(arr[bi], arr[bj], m)] = False
+                for offs in _bucket_condensed_offset_chunks(local_idxs, m):
+                    conflict_mask[offs] = False
         if not conflict_mask.any():
             return None
         return conflict_mask
@@ -2359,9 +2424,8 @@ def _augmented_cluster_conflict_mask(
 
     # Never mark titled pairs in the same must-link component or sharing a require seed or direct supervision.
     for gid in multi_titled_gids:
-        arr = np.asarray(gid_to_titled[gid], dtype=np.int64)
-        bi, bj = np.triu_indices(len(arr), k=1)
-        conflict_mask[condensed_offsets(arr[bi], arr[bj], m)] = False
+        for offs in _bucket_condensed_offset_chunks(gid_to_titled[gid], m):
+            conflict_mask[offs] = False
     if not ignore_cluster_seeds and dataset.cluster_seeds_require:
         seed_buckets: Dict[int, List[int]] = defaultdict(list)
         for idx, pid in enumerate(member_pids):
@@ -2370,9 +2434,8 @@ def _augmented_cluster_conflict_mask(
                 seed_buckets[seed].append(idx)
         for bucket in seed_buckets.values():
             if len(bucket) > 1:
-                arr = np.asarray(bucket, dtype=np.int64)
-                bi, bj = np.triu_indices(len(arr), k=1)
-                conflict_mask[condensed_offsets(arr[bi], arr[bj], m)] = False
+                for offs in _bucket_condensed_offset_chunks(bucket, m):
+                    conflict_mask[offs] = False
     if partial_supervision:
         pid_to_local = {pid: idx for idx, pid in enumerate(member_pids)}
         for pid_a, pid_b in partial_supervision:
@@ -2520,10 +2583,17 @@ def _refine_conflicting_clusters(
         by_label[label].append(idx)
 
     n = len(titled_paper_ids)
+    if partial_supervision:
+        scope_pids = (
+            titled_paper_ids + [npid for nulls in must_link_ctx.comp_nulls.values() for npid in nulls]
+            if (must_link_ctx is not None and must_link_ctx.comp_nulls)
+            else titled_paper_ids
+        )
+        partial_supervision = _canonical_block_supervision(scope_pids, partial_supervision)
     refined: Optional[List[int]] = None
     next_label = max(labels, default=-1) + 1
     require_seeds = {} if ignore_cluster_seeds else dataset.cluster_seeds_require
-    disallow_pairs = dataset.cluster_seeds_disallow
+    disallow = dataset._disallow_partners() if dataset.cluster_seeds_disallow else {}
 
     for label, positions in by_label.items():
         m = len(positions)
@@ -2567,26 +2637,37 @@ def _refine_conflicting_clusters(
             if ab and len(ab) >= 200:
                 abs_buckets[ab[:200]].append(local_idx)
         zero = np.asarray(0.0, dtype=sub_dists.dtype)
+        pid_to_local = {pid: idx for idx, pid in enumerate(member_pids)}
         for bucket in abs_buckets.values():
             if len(bucket) < 2:
                 continue
-            arr = np.array(bucket, dtype=np.int64)
-            bi, bj = np.triu_indices(len(arr), k=1)
-            bucket_offsets = condensed_offsets(arr[bi], arr[bj], m)
-            if conflict_mask[bucket_offsets].any():
+            if any(conflict_mask[offs].any() for offs in _bucket_condensed_offset_chunks(bucket, m)):
                 continue
-            if not partial_supervision and not disallow_pairs:
-                sub_dists[bucket_offsets] = zero
-            else:
-                for a, b in combinations(bucket, 2):
-                    pid_a, pid_b = member_pids[a], member_pids[b]
-                    if partial_supervision and (
-                        (pid_a, pid_b) in partial_supervision or (pid_b, pid_a) in partial_supervision
-                    ):
-                        continue
-                    if disallow_pairs and ((pid_a, pid_b) in disallow_pairs or (pid_b, pid_a) in disallow_pairs):
-                        continue
-                    sub_dists[a * m - a * (a + 1) // 2 + (b - a - 1)] = zero
+            preserved: List[Tuple[int, float]] = []
+            if partial_supervision or disallow:
+                bucket_set = set(bucket)
+                if partial_supervision:
+                    for pid_a, pid_b in partial_supervision:
+                        ia = pid_to_local.get(pid_a)
+                        ib = pid_to_local.get(pid_b)
+                        if ia is not None and ib is not None and ia != ib and ia in bucket_set and ib in bucket_set:
+                            u, v = (ia, ib) if ia < ib else (ib, ia)
+                            off = u * m - u * (u + 1) // 2 + (v - u - 1)
+                            preserved.append((off, float(sub_dists[off])))
+                if disallow:
+                    for a_idx in bucket:
+                        others = disallow.get(member_pids[a_idx])
+                        if not others:
+                            continue
+                        for other_pid in others:
+                            b_idx = pid_to_local.get(other_pid)
+                            if b_idx is not None and b_idx > a_idx and b_idx in bucket_set:
+                                off = a_idx * m - a_idx * (a_idx + 1) // 2 + (b_idx - a_idx - 1)
+                                preserved.append((off, float(sub_dists[off])))
+            for offs in _bucket_condensed_offset_chunks(bucket, m):
+                sub_dists[offs] = zero
+            for off, orig_val in preserved:
+                sub_dists[off] = orig_val
 
         # Propagate conflicts across records in this cluster that share a direct work ID
         # (DOI, PMID, arXiv ID) so a third-party copy of work B cannot land in work A's subcluster.
@@ -2600,8 +2681,6 @@ def _refine_conflicting_clusters(
 
         seen_work_id: Dict[Tuple[str, str], int] = {}
         merged_any_work_id = False
-        pid_to_local = {pid: idx for idx, pid in enumerate(member_pids)}
-        disallow = dataset._disallow_partners() if dataset.cluster_seeds_disallow else {}
 
         def _is_disallowed(ia: int, ib: int) -> bool:
             pa, pb = member_pids[ia], member_pids[ib]
@@ -2706,9 +2785,8 @@ def _refine_conflicting_clusters(
                             req_buckets[seed].append(idx)
                     for bucket in req_buckets.values():
                         if len(bucket) > 1:
-                            arr = np.asarray(bucket, dtype=np.int64)
-                            bi, bj = np.triu_indices(len(arr), k=1)
-                            propagated_mask[condensed_offsets(arr[bi], arr[bj], m)] = False
+                            for offs in _bucket_condensed_offset_chunks(bucket, m):
+                                propagated_mask[offs] = False
                 if partial_supervision:
                     for (pid_a, pid_b), dist_val in partial_supervision.items():
                         if dist_val >= LARGE_DISTANCE:
@@ -2723,7 +2801,7 @@ def _refine_conflicting_clusters(
         sub_model = make_cluster_model()
         if isinstance(sub_model, FastCluster):
             sub_model.preserve_input = False
-            if sub_model.linkage == "single":
+            if sub_model.linkage not in ("average", "complete"):
                 sub_model.linkage = "average"
         eps_val = float(getattr(sub_model, "eps", 1.0))
         large_sep = max(float(LARGE_DISTANCE), float(m) * float(m) * max(100.0, eps_val * 10.0))
@@ -3401,9 +3479,13 @@ class Clusterer:
         # Walk every input block, not just blocks with titled papers: a block whose papers all
         # lack titles used to vanish from the output.
         all_block_keys = list(dict.fromkeys(list(block_dict_no_null_titles) + list(block_dict_null_titles)))
+        block_supervision = _partition_block_supervision(
+            all_block_keys, block_dict, block_dict_null_titles, partial_supervision
+        )
         for block_key in all_block_keys:
             titled_paper_ids = block_dict.get(block_key, [])
             null_title_paper_ids = block_dict_null_titles.get(block_key, [])
+            block_ps = block_supervision.get(block_key, {})
             effective_ignore_seeds = (
                 incremental_dont_use_cluster_seeds or not self.use_default_constraints_as_supervision
             )
@@ -3411,7 +3493,7 @@ class Clusterer:
                 titled_paper_ids,
                 null_title_paper_ids,
                 dataset,
-                partial_supervision,
+                block_ps,
                 dont_merge_cluster_seeds=self.dont_merge_cluster_seeds,
                 ignore_cluster_seeds=effective_ignore_seeds,
                 check_null_title_conflicts=self.use_default_constraints_as_supervision,
@@ -3512,7 +3594,7 @@ class Clusterer:
                         distances,
                         dataset,
                         lambda: self.set_params(cluster_model_params, clone_flag=True),
-                        partial_supervision,
+                        block_ps,
                         ignore_cluster_seeds=incremental_dont_use_cluster_seeds,
                         dont_merge_cluster_seeds=self.dont_merge_cluster_seeds,
                         must_link_ctx=must_link_ctx,
@@ -3529,7 +3611,7 @@ class Clusterer:
                     join_titled=True,
                     dont_merge_cluster_seeds=self.dont_merge_cluster_seeds,
                     ignore_cluster_seeds=incremental_dont_use_cluster_seeds,
-                    partial_supervision=partial_supervision,
+                    partial_supervision=block_ps,
                     must_link_ctx=must_link_ctx,
                 )
                 if joined_titled != labels:
@@ -3539,7 +3621,7 @@ class Clusterer:
                         distances,
                         dataset,
                         lambda: self.set_params(cluster_model_params, clone_flag=True),
-                        partial_supervision,
+                        block_ps,
                         ignore_cluster_seeds=incremental_dont_use_cluster_seeds,
                         dont_merge_cluster_seeds=self.dont_merge_cluster_seeds,
                         must_link_ctx=must_link_ctx,
@@ -3553,7 +3635,7 @@ class Clusterer:
                             join_titled=True,
                             dont_merge_cluster_seeds=self.dont_merge_cluster_seeds,
                             ignore_cluster_seeds=incremental_dont_use_cluster_seeds,
-                            partial_supervision=partial_supervision,
+                            partial_supervision=block_ps,
                             must_link_ctx=must_link_ctx,
                         )
                     else:
@@ -3576,7 +3658,7 @@ class Clusterer:
                     join_titled=False,
                     dont_merge_cluster_seeds=self.dont_merge_cluster_seeds,
                     ignore_cluster_seeds=effective_ignore_seeds,
-                    partial_supervision=partial_supervision,
+                    partial_supervision=block_ps,
                     must_link_ctx=must_link_ctx,
                 )
 
