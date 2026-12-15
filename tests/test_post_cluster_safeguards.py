@@ -2599,3 +2599,132 @@ class TestReviewRegressionFixes:
         dt_abs = time.perf_counter() - t1
         assert len(out_abs) == 1 and len(next(iter(out_abs.values()))) == 1000
         assert dt_abs < 1.0, f"incremental differing-prefix abstract screening took {dt_abs:.2f}s"
+
+    def test_incremental_bucket_evidence_survives_evidence_less_grobid_seed(self):
+        # Astra round-19 #1: a Grobid seed lacking an abstract or URI must not disable per-bucket
+        # abstract/URI exemption for publisher records in predict_incremental (would regress to O(N^2)).
+        import time
+        from unittest.mock import patch
+
+        shared_body = " ".join(f"word{j}" for j in range(50))
+        papers = {
+            "seed": _paper(title="Editorial", source="Grobid", pdf_hash="h"),
+            **{
+                f"u{i}": _paper(
+                    title="Editorial",
+                    source="UChicago",
+                    source_id=str(i),
+                    pdf_hash="h",
+                    abstract=f"issue{i} {shared_body}",
+                )
+                for i in range(999)
+            },
+        }
+        ds = PDData(
+            papers,
+            name="inc_grobid_seed_bucket_ev",
+            mode="inference",
+            cluster_seeds={"seed": {"u0": "require"}},
+        )
+        clusterer = Clusterer(FeaturizationInfo(), _ConstantClassifier(0.9), n_jobs=1)
+        clusterer.set_params({"eps": 0.5})
+
+        orig_conflict = ds.has_post_cluster_conflict
+        calls = 0
+
+        def counting_conflict(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            return orig_conflict(*args, **kwargs)
+
+        t0 = time.perf_counter()
+        with patch.object(ds, "has_post_cluster_conflict", side_effect=counting_conflict):
+            out = clusterer.predict_incremental(list(ds.papers), ds)
+        dt = time.perf_counter() - t0
+        assert len(out) == 1 and len(next(iter(out.values()))) == 1000
+        assert calls == 0, f"expected 0 scalar conflict calls with per-bucket abstract evidence, got {calls}"
+        assert dt < 1.0, f"incremental screening with Grobid seed took {dt:.2f}s"
+
+        papers_split = {
+            "seed": _paper(title="Editorial", source="Grobid", pdf_hash="h"),
+            "u0": _paper(
+                title="Editorial",
+                source="UChicago",
+                source_id="0",
+                pdf_hash="h",
+                abstract=f"alpha {shared_body}",
+            ),
+            "u1": _paper(
+                title="Editorial",
+                source="UChicago",
+                source_id="1",
+                pdf_hash="h",
+                abstract=" ".join(f"other{j}" for j in range(50)),
+            ),
+        }
+        ds_split = PDData(
+            papers_split,
+            name="inc_grobid_seed_disjoint_abs",
+            mode="inference",
+            cluster_seeds={"seed": {"u0": "require"}},
+        )
+        out_split = clusterer.predict_incremental(list(ds_split.papers), ds_split)
+        assert {frozenset(v) for v in out_split.values()} == {frozenset({"seed", "u0"}), frozenset({"u1"})}
+
+    def test_default_constraints_disabled_and_partial_supervision_override_in_must_link_context(self):
+        # Astra round-19 #2: use_default_constraints_as_supervision=False must ignore cluster seeds in
+        # _build_must_link_context, and explicit partial_supervision < LARGE_DISTANCE must override
+        # cluster_seeds_disallow consistently across clustering, refinement, and ID joins.
+        def _three_papers():
+            return {
+                k: _paper(title="Quantum Field Theory", authors=[("Alice", "Smith")], year=2020, source="Grobid")
+                for k in ("a", "b", "c")
+            }
+
+        ps = {("a", "b"): 0.0, ("a", "c"): 0.05, ("b", "c"): 0.05}
+        c_false = Clusterer(
+            FeaturizationInfo(),
+            _ConstantClassifier(0.05),
+            n_jobs=1,
+            use_default_constraints_as_supervision=False,
+        )
+        c_false.set_params({"eps": 0.5})
+
+        ds_dis = PDData(_three_papers(), name="no_def_dis", mode="inference", cluster_seeds={"a": {"c": "disallow"}})
+        out_dis, _ = c_false.predict({"b": ["a", "b", "c"]}, ds_dis, partial_supervision=ps)
+        assert {frozenset(v) for v in out_dis.values()} == {frozenset({"a", "b", "c"})}
+
+        ds_req = PDData(
+            _three_papers(),
+            name="no_def_req",
+            mode="inference",
+            cluster_seeds={"a": {"a": "require"}, "c": {"c": "require"}},
+        )
+        out_req, _ = c_false.predict({"b": ["a", "b", "c"]}, ds_req, partial_supervision=ps)
+        assert {frozenset(v) for v in out_req.values()} == {frozenset({"a", "b", "c"})}
+
+        c_true = Clusterer(
+            FeaturizationInfo(),
+            _ConstantClassifier(0.05),
+            n_jobs=1,
+            use_default_constraints_as_supervision=True,
+        )
+        c_true.set_params({"eps": 0.5})
+
+        ds_ovr = PDData(_three_papers(), name="ps_ovr_dis", mode="inference", cluster_seeds={"a": {"c": "disallow"}})
+        out_ovr, _ = c_true.predict({"b": ["a", "b", "c"]}, ds_ovr, partial_supervision=ps)
+        assert {frozenset(v) for v in out_ovr.values()} == {frozenset({"a", "b", "c"})}
+
+        ds_keep = PDData(_three_papers(), name="ps_keep_dis", mode="inference", cluster_seeds={"a": {"c": "disallow"}})
+        out_keep, _ = c_true.predict(
+            {"b": ["a", "b", "c"]}, ds_keep, partial_supervision={("a", "b"): 0.0, ("b", "c"): 0.05}
+        )
+        assert {frozenset(v) for v in out_keep.values()} == {frozenset({"a", "b"}), frozenset({"c"})}
+
+        papers_null = {
+            "a": _paper(title="Quantum Field Theory", doi="10.1234/qft"),
+            "n": _paper(title=None, doi="10.1234/qft"),
+        }
+        ds_null = PDData(papers_null, name="ps_ovr_null_dis", mode="inference", cluster_seeds={"a": {"n": "disallow"}})
+        out_null, _ = c_true.predict({"b": ["a", "n"]}, ds_null, partial_supervision={("a", "n"): 0.0})
+        assert {frozenset(v) for v in out_null.values()} == {frozenset({"a", "n"})}
