@@ -749,7 +749,10 @@ class _BlockConstraints:
     def __init__(self, dataset: "PDData", paper_ids: List[str], *, indexed: bool = True):
         papers = [dataset.papers[str(paper_id)] for paper_id in paper_ids]
         self.source = _codes([paper.source for paper in papers])
-        self.publisher = np.array([paper.source in PUBLISHER_SOURCES for paper in papers], dtype=bool)
+        self.publisher = np.array(
+            [paper.source in PUBLISHER_SOURCES and paper.allow_merge_distinct_ids is not True for paper in papers],
+            dtype=bool,
+        )
         self.source_id = _codes([paper.source_id for paper in papers])
         self.notice = np.array([paper_id in dataset.correction_notices for paper_id in paper_ids], dtype=bool)
         self.doi = _codes([paper.doi for paper in papers])
@@ -796,6 +799,7 @@ class _BlockConstraints:
                 & (self.source_id[right] >= 0)
                 & (self.source[left] == self.source[right])
                 & self.publisher[left]
+                & self.publisher[right]
                 & (self.source_id[left] != self.source_id[right])
             )
             values[same] = CLUSTER_SEEDS_LOOKUP["disallow"]
@@ -1327,6 +1331,8 @@ class PDData:
             and paper_2.source_id is not None
             and paper_1.source == paper_2.source
             and paper_1.source in PUBLISHER_SOURCES
+            and paper_1.allow_merge_distinct_ids is not True
+            and paper_2.allow_merge_distinct_ids is not True
             and paper_1.source_id != paper_2.source_id
         ):
             # same source but different ids: can't be the same paper

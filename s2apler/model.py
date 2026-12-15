@@ -294,13 +294,14 @@ class _BoilerplateBucket:
 class _IdCorroborationMeta:
     """O(1) corroboration summary for distinct DOI or PMID groups."""
 
-    __slots__ = ("surnames", "min_year", "max_year", "short_count")
+    __slots__ = ("surnames", "min_year", "max_year", "short_count", "short_missing_surname")
 
     def __init__(self) -> None:
         self.surnames: Set[str] = set()
         self.min_year: int = 0
         self.max_year: int = 0
         self.short_count: int = 0
+        self.short_missing_surname: bool = False
 
     def add(self, paper: Paper) -> None:
         surname = _surname(paper)
@@ -314,10 +315,13 @@ class _IdCorroborationMeta:
                 self.max_year = year
         if _short_title(paper):
             self.short_count += 1
+            if not surname:
+                self.short_missing_surname = True
 
     def merge_from(self, other: "_IdCorroborationMeta") -> None:
         self.surnames |= other.surnames
         self.short_count += other.short_count
+        self.short_missing_surname = self.short_missing_surname or other.short_missing_surname
         if other.max_year > 0:
             if self.min_year == 0 or other.min_year < self.min_year:
                 self.min_year = other.min_year
@@ -328,15 +332,19 @@ class _IdCorroborationMeta:
         year_span = self.max_year - self.min_year if self.max_year > 0 else 0
         both_short = self.short_count >= 2
         diff_surname = len(self.surnames) >= 2
-        return (diff_surname and (both_short or year_span >= 3)) or (both_short and year_span >= 5)
+        return (diff_surname and (both_short or year_span >= 3)) or (
+            both_short and year_span >= 5 and self.short_missing_surname
+        )
 
     def can_corroborate_paper(self, paper: Paper) -> bool:
         surname = _surname(paper)
         year = _year(paper)
+        short_p = _short_title(paper)
         diff_surname = bool(surname and self.surnames and (len(self.surnames) > 1 or surname not in self.surnames))
-        both_short = _short_title(paper) and self.short_count > 0
+        both_short = short_p and self.short_count > 0
         max_gap = max(abs(year - self.min_year), abs(year - self.max_year)) if (year > 0 and self.max_year > 0) else 0
-        return (diff_surname and (both_short or max_gap >= 3)) or (both_short and max_gap >= 5)
+        missing_for_short = self.short_missing_surname or (short_p and not surname)
+        return (diff_surname and (both_short or max_gap >= 3)) or (both_short and max_gap >= 5 and missing_for_short)
 
     def can_corroborate_meta(self, other: "_IdCorroborationMeta") -> bool:
         diff_surname = bool(
@@ -350,7 +358,8 @@ class _IdCorroborationMeta:
             if (self.max_year > 0 and other.max_year > 0)
             else 0
         )
-        return (diff_surname and (both_short or max_gap >= 3)) or (both_short and max_gap >= 5)
+        missing_for_short = self.short_missing_surname or other.short_missing_surname
+        return (diff_surname and (both_short or max_gap >= 3)) or (both_short and max_gap >= 5 and missing_for_short)
 
 
 def _exact_evidence_keys(paper: Paper) -> FrozenSet[Tuple[str, str]]:
@@ -2769,9 +2778,7 @@ def _cluster_conflict_mask(
 
     if partial_supervision:
         pid_to_local = {pid: idx for idx, pid in enumerate(member_pids)}
-        for (pid_a, pid_b), dist_val in partial_supervision.items():
-            if dist_val != 0:
-                continue
+        for pid_a, pid_b in partial_supervision:
             ia = pid_to_local.get(pid_a)
             ib = pid_to_local.get(pid_b)
             if ia is not None and ib is not None and ia != ib:

@@ -2908,3 +2908,82 @@ class TestReviewRegressionFixes:
         )
         out_pdf = clusterer.predict_incremental(["0", "1", "2"], ds_pdf)
         assert {frozenset(v) for v in out_pdf.values()} == {frozenset({"0", "1"}), frozenset({"2"})}
+
+    def test_direct_soft_supervision_overrides_heuristic_conflict_with_or_without_null_companion(self):
+        # Astra round-23 #1: _cluster_conflict_mask must clear direct non-zero partial_supervision
+        # pairs consistently with _augmented_cluster_conflict_mask (regardless of an empty null companion).
+        clusterer = Clusterer(FeaturizationInfo(), _ConstantClassifier(0.1), n_jobs=1)
+        clusterer.set_params({"eps": 0.5})
+        for with_null in (False, True):
+            papers = {
+                "a": _paper(title="Same Title", source="Springer", source_id="s1"),
+                "b": _paper(title="Same Title", source="Springer", source_id="s2"),
+            }
+            seeds = None
+            if with_null:
+                papers["n"] = _paper(title=None)
+                seeds = {"a": {"n": "require"}}
+            ds = PDData(papers, name=f"direct_soft_ps_{with_null}", mode="inference", cluster_seeds=seeds)
+            out, _ = clusterer.predict({"b": list(papers)}, ds, partial_supervision={("a", "b"): 0.1})
+            expected = {frozenset({"a", "b", "n"})} if with_null else {frozenset({"a", "b"})}
+            assert {frozenset(v) for v in out.values()} == expected
+
+    def test_incremental_pmid_screening_stays_linear_for_identical_surname_with_large_year_gap(self):
+        # Astra round-23 #2: short-title records with identical known surnames and distinct PMIDs
+        # spanning >=5 years must not trigger quadratic PMID bucket scans (~5.9s at n=2,000 before fix).
+        import time
+
+        n = 2000
+        papers = {
+            str(i): _paper(
+                title="Short",
+                authors=[("A", "Smith")],
+                year=2000 if (i % 2 == 0) else 2010,
+                pmid=f"pm_{i}",
+            )
+            for i in range(n)
+        }
+        ds = PDData(papers, name="inc_pmid_same_surname_gap", mode="inference", cluster_seeds={"0": {"1": "require"}})
+        clusterer = Clusterer(FeaturizationInfo(), _ConstantClassifier(0.1), n_jobs=1)
+        clusterer.set_params({"eps": 0.5})
+        t0 = time.perf_counter()
+        out = clusterer.predict_incremental(list(ds.papers), ds)
+        dt = time.perf_counter() - t0
+        assert len(out) == 1 and len(next(iter(out.values()))) == n
+        assert dt < 1.0, f"incremental PMID same-surname screening took {dt:.2f}s"
+
+        papers_missing = {
+            "0": _paper(title="Short", authors=[("A", "Smith")], year=2000, pmid="pm_0"),
+            "1": _paper(title="Short", authors=[("A", "Smith")], year=2000, pmid="pm_1"),
+            "2": _paper(title="Short", authors=[], year=2010, pmid="pm_2"),
+        }
+        ds_m = PDData(
+            papers_missing, name="inc_pmid_missing_surname", mode="inference", cluster_seeds={"0": {"1": "require"}}
+        )
+        out_m = clusterer.predict_incremental(["0", "1", "2"], ds_m)
+        assert {frozenset(v) for v in out_m.values()} == {frozenset({"0", "1"}), frozenset({"2"})}
+
+    def test_allow_merge_distinct_ids_true_opts_out_of_static_publisher_constraint(self):
+        # Astra round-23 #3: allow_merge_distinct_ids=True must also opt out of the static
+        # PUBLISHER_SOURCES disallow constraint in get_constraint and _BlockConstraints.
+        clusterer = Clusterer(FeaturizationInfo(), _ConstantClassifier(0.1), n_jobs=1)
+        clusterer.set_params({"eps": 0.5})
+        for src, a1, a2, should_merge in (
+            ("Springer", True, True, True),
+            ("springer", True, True, True),
+            ("Springer", True, None, True),
+            ("Springer", None, True, True),
+            ("Springer", None, None, False),
+        ):
+            papers = {
+                "a": _paper(title="Collections", source=src, source_id="id1", allow_merge_distinct_ids=a1),
+                "b": _paper(title="Collections", source=src, source_id="id2", allow_merge_distinct_ids=a2),
+            }
+            ds = PDData(papers, name=f"opt_out_{src}_{a1}_{a2}", mode="inference")
+            out, _ = clusterer.predict({"b": ["a", "b"]}, ds)
+            if should_merge:
+                assert ds.get_constraint("a", "b") is None
+                assert {frozenset(v) for v in out.values()} == {frozenset({"a", "b"})}
+            else:
+                assert ds.get_constraint("a", "b") is not None
+                assert {frozenset(v) for v in out.values()} == {frozenset({"a"}), frozenset({"b"})}
