@@ -197,15 +197,7 @@ class Predictor:
                     grouped_blocks.setdefault(_bfind(bk), []).append(bk)
 
                 out = {}
-
-                def _put_cluster(key: str, pids: List[str]) -> None:
-                    if key in out:
-                        suffix = 1
-                        while f"{key}_{suffix}" in out:
-                            suffix += 1
-                        key = f"{key}_{suffix}"
-                    out[key] = pids
-
+                new_clusters: List[List[str]] = []
                 require_order = {pid: idx for idx, pid in enumerate(dataset.cluster_seeds_require)}
                 disallow_partners = dataset._disallow_partners() if dataset.cluster_seeds_disallow else {}
                 altered_order = (
@@ -214,7 +206,7 @@ class Predictor:
                     else None
                 )
                 unseeded_blocks: Dict[str, List[str]] = {}
-                for group_root, bks in grouped_blocks.items():
+                for bks in grouped_blocks.values():
                     group_pids = [pid for bk in bks for pid in blocks[bk]]
                     if not any(pid in dataset.cluster_seeds_require for pid in group_pids):
                         for bk in bks:
@@ -229,11 +221,22 @@ class Predictor:
                         altered_order=altered_order,
                     )
                     group_out = self.clusterer.predict_incremental(group_pids, group_ds)
+                    # subset_for_seeds numbers seeds locally from zero in each group.
+                    # Return the original request-wide IDs, as in single-block predictions.
+                    request_ids = {
+                        str(local_id): str(dataset.cluster_seeds_require[pid])
+                        for pid, local_id in group_ds.cluster_seeds_require.items()
+                    }
                     for cid, pids in group_out.items():
-                        _put_cluster(f"{group_root}_{cid}", pids)
+                        if cid in request_ids:
+                            out[request_ids[cid]] = pids
+                        else:
+                            new_clusters.append(pids)
                 if unseeded_blocks:
-                    for cid, pids in self.clusterer.predict(unseeded_blocks, dataset)[0].items():
-                        _put_cluster(cid, pids)
+                    new_clusters.extend(self.clusterer.predict(unseeded_blocks, dataset)[0].values())
+                # Reserve all seed IDs before assigning numbers to new clusters.
+                for index, pids in enumerate(new_clusters, start=dataset.max_seed_cluster_id or 0):
+                    out[str(index)] = pids
         else:
             out = self.clusterer.predict(blocks, dataset)[0]
         return Prediction(prediction=out)

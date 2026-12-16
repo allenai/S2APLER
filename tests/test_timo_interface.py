@@ -104,7 +104,36 @@ def test_predict_one_with_cluster_seeds_clusters_incrementally(predictor, raw_pa
     assert len(calls) == 1
     assert_partition(prediction, raw_papers)
     cluster_of = {paper_id: key for key, cluster in prediction.items() for paper_id in cluster}
-    assert cluster_of[seeded_a] == cluster_of[seeded_b]
+    assert cluster_of[seeded_a] == cluster_of[seeded_b] == "0"
+
+
+@requires_prod_model
+@pytest.mark.parametrize("reverse", [False, True])
+def test_seed_ids_follow_request_order_across_blocks(predictor, reverse):
+    # Both seeded blocks number their first seed locally as zero. The request
+    # assigns IDs in seed order, even when the blocks are visited in reverse.
+    blocks = {"a": "x", "b": "x", "c": "y", "d": "y", "e": "z", "f": "x", "g": "w"}
+    papers = {
+        key: {"sourced_paper_id": key, "title": None, "authors": [], "block": block} for key, block in blocks.items()
+    }
+    if reverse:
+        papers = dict(reversed(list(papers.items())))
+    seeds = {"c": {"d": "require"}, "a": {"b": "require", "g": "require", "f": "disallow"}}
+    prediction = predictor.predict_one(Instance(papers=papers, cluster_seeds=seeds)).prediction
+    assert_partition(prediction, papers)
+    assert set(prediction["0"]) == {"c", "d"}
+    assert set(prediction["1"]) == {"a", "b", "g"}
+    assert {tuple(prediction["2"]), tuple(prediction["3"])} == {("e",), ("f",)}
+
+
+@requires_prod_model
+def test_missing_seed_group_does_not_renumber_present_seeds(predictor):
+    papers = {key: {"sourced_paper_id": key, "block": block} for key, block in (("a", "x"), ("b", "x"), ("c", "y"))}
+    seeds = {"missing1": {"missing2": "require"}, "a": {"b": "require"}}
+    prediction = predictor.predict_one(Instance(papers=papers, cluster_seeds=seeds)).prediction
+    assert_partition(prediction, papers)
+    assert set(prediction["1"]) == {"a", "b"}
+    assert prediction["2"] == ["c"]
 
 
 @requires_prod_model
