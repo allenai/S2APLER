@@ -29,6 +29,7 @@ assert "pandas" not in sys.modules
 """,
         ],
         check=True,
+        timeout=60,
     )
 
 
