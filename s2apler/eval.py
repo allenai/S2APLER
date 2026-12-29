@@ -12,19 +12,8 @@ import os
 from os.path import join
 
 import numpy as np
-import shap
-import matplotlib.pyplot as plt
-import seaborn as sns
-
-from sklearn.metrics import roc_curve, auc
-from sklearn.metrics import precision_recall_fscore_support
-from sklearn.metrics import average_precision_score
-from sklearn.metrics import precision_recall_curve
-
 
 logger = logging.getLogger("s2apler")
-
-sns.set(context="talk")
 
 
 def cluster_eval(
@@ -109,6 +98,8 @@ def _positive_class_shap_values(model: Any, X: Optional[np.ndarray]) -> np.ndarr
     -------
     np.ndarray: the positive-class SHAP values
     """
+    import shap
+
     values = shap.TreeExplainer(model).shap_values(X)
     if isinstance(values, list):
         return values[1]
@@ -167,57 +158,71 @@ def pairwise_eval(
 
     y_prob = classifier.predict_proba(X)[:, 1]
 
-    # plot AUROC
-    fpr, tpr, _ = roc_curve(y, y_prob)
-    roc_auc = auc(fpr, tpr)
-
-    plt.figure(0, figsize=(15, 15))
-    plt.plot(fpr, tpr, lw=2, label="ROC curve (area = %0.2f)" % roc_auc)
-    plt.xlim((-0.01, 1.0))
-    plt.ylim((0.0, 1.05))
-    plt.xlabel("False Positive Rate")
-    plt.ylabel("True Positive Rate")
-    plt.title(f"ROC Curve for {title}")
-    plt.legend(loc="lower right")
-    plt.savefig(join(figs_path, base_name + "_roc.png"))
-    plt.clf()
-    plt.close()
-
-    # plot AUPR
-    precision, recall, _ = precision_recall_curve(y, y_prob)
-    avg_precision = average_precision_score(y, y_prob)
-
-    plt.figure(1, figsize=(15, 15))
-    plt.plot(
-        precision,
-        recall,
-        lw=2,
-        label="PR curve (average precision = %0.2f)" % avg_precision,
+    # Keep the plotting stack off the cluster-scoring and inference import path.
+    import matplotlib.pyplot as plt
+    import seaborn as sns
+    from sklearn.metrics import (
+        auc,
+        average_precision_score,
+        precision_recall_curve,
+        precision_recall_fscore_support,
+        roc_curve,
     )
-    plt.xlabel("Precision")
-    plt.ylabel("Recall")
-    plt.title(f"PR Curve for {title}")
-    plt.legend(loc="lower left")
-    plt.savefig(join(figs_path, base_name + "_pr.png"))
-    plt.clf()
-    plt.close()
 
-    # plot SHAP
-    if not skip_shap:
-        shap_values = _positive_class_shap_values(classifier, X)
-        plt.figure(2)
-        shap.summary_plot(
-            shap_values,
-            X,
-            plot_type=shap_plot_type,
-            feature_names=shap_feature_names,
-            show=False,
-            max_display=len(shap_feature_names),
-        )
-        plt.tight_layout()
-        plt.savefig(join(figs_path, base_name + "_shap.png"))
+    with sns.axes_style("darkgrid"), sns.plotting_context("talk"), sns.color_palette("deep"):
+        # plot AUROC
+        fpr, tpr, _ = roc_curve(y, y_prob)
+        roc_auc = auc(fpr, tpr)
+
+        plt.figure(0, figsize=(15, 15))
+        plt.plot(fpr, tpr, lw=2, label="ROC curve (area = %0.2f)" % roc_auc)
+        plt.xlim((-0.01, 1.0))
+        plt.ylim((0.0, 1.05))
+        plt.xlabel("False Positive Rate")
+        plt.ylabel("True Positive Rate")
+        plt.title(f"ROC Curve for {title}")
+        plt.legend(loc="lower right")
+        plt.savefig(join(figs_path, base_name + "_roc.png"))
         plt.clf()
         plt.close()
+
+        # plot AUPR
+        precision, recall, _ = precision_recall_curve(y, y_prob)
+        avg_precision = average_precision_score(y, y_prob)
+
+        plt.figure(1, figsize=(15, 15))
+        plt.plot(
+            precision,
+            recall,
+            lw=2,
+            label="PR curve (average precision = %0.2f)" % avg_precision,
+        )
+        plt.xlabel("Precision")
+        plt.ylabel("Recall")
+        plt.title(f"PR Curve for {title}")
+        plt.legend(loc="lower left")
+        plt.savefig(join(figs_path, base_name + "_pr.png"))
+        plt.clf()
+        plt.close()
+
+        # plot SHAP
+        if not skip_shap:
+            import shap
+
+            shap_values = _positive_class_shap_values(classifier, X)
+            plt.figure(2)
+            shap.summary_plot(
+                shap_values,
+                X,
+                plot_type=shap_plot_type,
+                feature_names=shap_feature_names,
+                show=False,
+                max_display=len(shap_feature_names),
+            )
+            plt.tight_layout()
+            plt.savefig(join(figs_path, base_name + "_shap.png"))
+            plt.clf()
+            plt.close()
 
     # collect metrics and return
     pr, rc, f1, _ = precision_recall_fscore_support(y, y_prob > thresh_for_f1, beta=1.0, average="macro")
