@@ -1,8 +1,11 @@
 import unittest
-import numpy as np
-import pandas as pd
 from collections import Counter
 from typing import Any
+from unittest.mock import patch
+
+import numpy as np
+import pandas as pd
+from text_unidecode import unidecode
 
 from s2apler.text import (
     normalize_text,
@@ -28,6 +31,17 @@ class TestClusterer(unittest.TestCase):
                 assert np.isnan(prefix_dist("abc", missing))
         assert normalize_venue_name("NaN") == "nan"
         assert prefix_dist("abc", "abc") == 0.0
+
+    def test_ascii_transliteration_fast_path(self):
+        ascii_text = "".join(map(chr, range(128)))
+        assert unidecode(ascii_text) == ascii_text
+        with patch("s2apler.text.unidecode", wraps=unidecode) as transliterate:
+            assert normalize_text("O'Neil-Smith", True) == "oneilsmith"
+            assert normalize_venue_name("Robotics") == "robotics"
+            transliterate.assert_not_called()
+        assert normalize_venue_name("Montréal") == normalize_venue_name("Montreal")
+        with patch("s2apler.text.latex_to_text", return_value="café"):
+            assert normalize_text(r"caf\'e") == "cafe"
 
     def test_normalize_text(self):
         assert "" == normalize_text(None)
