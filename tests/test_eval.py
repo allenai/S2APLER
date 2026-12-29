@@ -101,8 +101,11 @@ def test_pairwise_eval_with_shap(tmp_path):
     X = rng.random((300, 4))
     y = (X[:, 0] + X[:, 1] > 1).astype(int)
     classifier = lgb.LGBMClassifier(n_estimators=20, random_state=0, verbose=-1).fit(X, y)
-    with rc_context({"font.size": 11, "axes.facecolor": "white"}):
+    cycle = "cycler(color=['red', 'blue'], linestyle=['--', ':'])"
+    with rc_context({"font.size": 11, "axes.facecolor": "white", "axes.prop_cycle": cycle}):
+        custom_cycle = rcParams["axes.prop_cycle"]
         metrics = pairwise_eval(X, y, classifier, str(tmp_path), "t", ["a", "b", "c", "d"], shap_plot_type="bar")
+        assert rcParams["axes.prop_cycle"] == custom_cycle
         assert rcParams["font.size"] == 11
         assert rcParams["axes.facecolor"] == "white"
     assert 0.5 < metrics["AUROC"] <= 1

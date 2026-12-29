@@ -169,7 +169,7 @@ def pairwise_eval(
         roc_curve,
     )
 
-    with sns.axes_style("darkgrid"), sns.plotting_context("talk"), sns.color_palette("deep"):
+    with plt.rc_context(), sns.axes_style("darkgrid"), sns.plotting_context("talk"), sns.color_palette("deep"):
         # plot AUROC
         fpr, tpr, _ = roc_curve(y, y_prob)
         roc_auc = auc(fpr, tpr)
