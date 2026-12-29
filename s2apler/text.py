@@ -494,7 +494,10 @@ def normalize_text(text: Optional[str], special_case_apostrophes_and_dashes: boo
         # Prod failed whole requests on it; keep the raw text instead.
         except (IndexError, KeyError) as e:
             logger.debug(f"Failed to convert latex to text with: {text} and error {e}")
-    norm_text = unidecode(text).lower()
+    # LaTeX expansion can introduce non-ASCII characters into an ASCII input.
+    if not text.isascii():
+        text = unidecode(text)
+    norm_text = text.lower()
 
     if special_case_apostrophes_and_dashes:
         norm_text = norm_text.replace("'", "")
@@ -510,7 +513,8 @@ def normalize_venue_name(s: Optional[str]) -> str:
     if s is None or pd.isnull(s) or len(s) == 0:
         return ""
 
-    s = unidecode(s)  # Remove diacritics
+    if not s.isascii():
+        s = unidecode(s)  # Remove diacritics
     s = s.lower()
     s = RE_DASHES.sub("-", s)  # Normalize dashes
     s = RE_APOSTRAPHE_S.sub(r"\1s", s)
