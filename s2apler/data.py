@@ -12,10 +12,6 @@ from tqdm import tqdm
 
 from collections import defaultdict, Counter
 
-from sklearn.cluster import KMeans
-from sklearn.model_selection import train_test_split
-
-
 from s2apler.consts import (
     NUMPY_NAN,
     LARGE_DISTANCE,
@@ -1446,6 +1442,9 @@ class PDData:
         -------
         train/val/test block dictionaries
         """
+        from sklearn.cluster import KMeans
+        from sklearn.model_selection import train_test_split
+
         x = []
         y = []
         for block_id, papers in blocks.items():

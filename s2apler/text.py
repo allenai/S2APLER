@@ -4,7 +4,6 @@ import re
 import string
 from itertools import zip_longest
 import numpy as np
-import pandas as pd
 import logging
 from collections import Counter
 from pylatexenc.latex2text import LatexNodes2Text
@@ -450,8 +449,19 @@ def prefix_dist_helper(min_word: str, max_word: str) -> float:
     return 1.0
 
 
+def _is_null_scalar(value: object) -> bool:
+    """Keep pandas' handling of missing scalars without loading it for text."""
+    if isinstance(value, str):
+        return False
+    if value is None:
+        return True
+    import pandas as pd
+
+    return bool(pd.isnull(value))
+
+
 def prefix_dist(string_1: str, string_2: str) -> float:
-    if string_1 is None or pd.isnull(string_1) or string_2 is None or pd.isnull(string_2):
+    if _is_null_scalar(string_1) or _is_null_scalar(string_2):
         return NUMPY_NAN
     if string_1 == string_2:
         return 0.0
@@ -507,7 +517,7 @@ def normalize_text(text: Optional[str], special_case_apostrophes_and_dashes: boo
 
 
 def normalize_venue_name(s: Optional[str]) -> str:
-    if s is None or pd.isnull(s) or len(s) == 0:
+    if s is None or _is_null_scalar(s) or len(s) == 0:
         return ""
 
     s = unidecode(s)  # Remove diacritics

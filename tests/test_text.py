@@ -1,9 +1,13 @@
 import unittest
 import numpy as np
+import pandas as pd
 from collections import Counter
+from typing import Any
 
 from s2apler.text import (
     normalize_text,
+    normalize_venue_name,
+    prefix_dist,
     name_text_features,
     get_text_ngrams,
     get_text_ngrams_words,
@@ -14,6 +18,17 @@ from s2apler.consts import NUMPY_NAN
 
 
 class TestClusterer(unittest.TestCase):
+    def test_missing_text_scalars(self):
+        # Dataframe inputs can contain missing markers even in text columns.
+        values: tuple[Any, ...] = (None, np.nan, pd.NA, pd.NaT)
+        for missing in values:
+            with self.subTest(missing=missing):
+                assert normalize_venue_name(missing) == ""
+                assert np.isnan(prefix_dist(missing, "abc"))
+                assert np.isnan(prefix_dist("abc", missing))
+        assert normalize_venue_name("NaN") == "nan"
+        assert prefix_dist("abc", "abc") == 0.0
+
     def test_normalize_text(self):
         assert "" == normalize_text(None)
         assert "" == normalize_text("")
