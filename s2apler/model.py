@@ -643,9 +643,23 @@ def _condensed_pair_chunks(n: int, max_pairs: int):
     row_ends = np.cumsum(np.arange(n - 1, 0, -1, dtype=np.int64))
     total = n * (n - 1) // 2
     for start in range(0, total, max_pairs):
-        offsets = np.arange(start, min(start + max_pairs, total), dtype=np.int64)
-        left = row_ends.searchsorted(offsets, side="right")
-        right = n - (row_ends[left] - offsets)
+        stop = min(start + max_pairs, total)
+        # For short chunks, direct lookup costs less than setting up row runs.
+        if stop - start <= 1024:
+            offsets = np.arange(start, stop, dtype=np.int64)
+            left = row_ends.searchsorted(offsets, side="right")
+            yield left, n - (row_ends[left] - offsets), start
+            continue
+        # Only the boundary rows can be partial. Expand the row lengths
+        # instead of looking up the row of every pair by binary search.
+        first = row_ends.searchsorted(start, side="right")
+        last = row_ends.searchsorted(stop, side="left")
+        ends = row_ends[first : last + 1]
+        counts = np.diff(ends, prepend=start)
+        counts[-1] -= ends[-1] - stop
+        left = np.repeat(np.arange(first, last + 1, dtype=np.int64), counts)
+        right = np.arange(start + n, stop + n, dtype=np.int64)
+        right -= row_ends[left]
         yield left, right, start
 
 
