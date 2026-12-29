@@ -91,13 +91,14 @@ Bump the version:
 ```bash
 # 1) edit VERSION
 # 2) sync manifests and both lockfiles
-uv run python scripts/sync_version.py
+uv run --no-project python scripts/sync_version.py
 # 3) rebuild the environment for the new version
 uv sync --extra dev
 ```
 
-- The pre-commit hook runs only when `VERSION` is staged; it runs steps 2 and 3 and stages the
-  updated files.
+- When `VERSION` is staged, the pre-commit hook checks the versions without
+  syncing the project environment. If they differ, it runs steps 2 and 3
+  and stages the updated files.
 - `scripts/sync_version.py` rewrites `pyproject.toml`, `s2apler_rust/Cargo.toml`, and the
   package entries in `s2apler_rust/Cargo.lock` and `uv.lock`. Cargo spells pre-releases
   `0.3.0-beta.1` where Python uses `0.3.0b1`.

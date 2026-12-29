@@ -6,7 +6,7 @@ one source archive and wheels for Linux (manylinux x86_64 and aarch64, musllinux
 
 ## Publish a release
 
-1. Set `VERSION`, run `uv run python scripts/sync_version.py`, then `uv sync --extra dev`.
+1. Set `VERSION`, run `uv run --no-project python scripts/sync_version.py`, then `uv sync --extra dev`.
 2. Run `uv run --no-project python scripts/run_ci_locally.py`, and merge the change to `main`.
 3. The merge starts `.github/workflows/release-rust.yml`, because it changes `VERSION`. A manual
    dispatch from `main` runs it too.
@@ -34,7 +34,7 @@ one source archive and wheels for Linux (manylinux x86_64 and aarch64, musllinux
 A beta lets integrators test a build before a final release.
 
 1. Set `VERSION` to a PEP 440 pre-release such as `0.3.0b1`, and run
-   `uv run python scripts/sync_version.py`; Cargo files receive `0.3.0-beta.1`.
+   `uv run --no-project python scripts/sync_version.py`. Cargo files receive `0.3.0-beta.1`.
 2. Push the branch and dispatch `release-rust.yml` on it. A pre-release builds and smoke-tests
    on any branch; the publish job runs only on `main`.
 3. Download the run's `release-distributions` artifact, and confirm every file carries the beta
