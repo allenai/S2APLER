@@ -5,15 +5,18 @@ Sync versions from VERSION into package manifests and lockfiles.
 Usage:
   uv run --no-project python scripts/sync_version.py
   uv run --no-project python scripts/sync_version.py --check
+  uv run --no-project python scripts/sync_version.py --check --staged
   uv run --no-project python scripts/sync_version.py --print-targets
 """
 
 from __future__ import annotations
 
 import argparse
-import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
+import re
+import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -80,14 +83,18 @@ def version_targets() -> tuple[VersionTarget, ...]:
     )
 
 
+def _parse_version(text: str, source: str) -> str:
+    version = text.strip()
+    if not re.fullmatch(PEP440_PATTERN, version):
+        raise SystemExit(f"{source} must be X.Y.Z or a PEP 440 pre-release such as X.Y.Zb1. Got: {version}")
+    return version
+
+
 def read_version(root: Path = ROOT) -> str:
     version_file = root / "VERSION"
     if not version_file.exists():
         raise SystemExit(f"VERSION file not found: {version_file}")
-    version = _read_text(version_file).strip()
-    if not re.fullmatch(PEP440_PATTERN, version):
-        raise SystemExit(f"VERSION must be X.Y.Z or a PEP 440 pre-release such as X.Y.Zb1. Got: {version}")
-    return version
+    return _parse_version(_read_text(version_file), "VERSION")
 
 
 def _read_text(path: Path) -> str:
@@ -100,12 +107,16 @@ def _write_text(path: Path, text: str) -> None:
         handle.write(text)
 
 
-def _single_match(path: Path, pattern: str) -> tuple[str, re.Match[str]]:
-    text = _read_text(path)
+def _single_match_text(text: str, source: str, pattern: str) -> re.Match[str]:
     matches = list(re.finditer(pattern, text))
     if len(matches) != 1:
-        raise SystemExit(f"Expected one version match in {path} for pattern: {pattern}; found {len(matches)}")
-    return text, matches[0]
+        raise SystemExit(f"Expected one version match in {source} for pattern: {pattern}; found {len(matches)}")
+    return matches[0]
+
+
+def _single_match(path: Path, pattern: str) -> tuple[str, re.Match[str]]:
+    text = _read_text(path)
+    return text, _single_match_text(text, str(path), pattern)
 
 
 def _version_from_match(match: re.Match[str]) -> str:
@@ -121,6 +132,14 @@ def _replacement_from_match(match: re.Match[str], version: str) -> str:
     return f"{groups['prefix']}{version}{groups['suffix']}"
 
 
+def _check_target_text(text: str, source: str, target: VersionTarget, expected: str) -> None:
+    match = _single_match_text(text, source, target.pattern)
+    found = _version_from_match(match)
+    spelled = target.spelled(expected)
+    if found != spelled:
+        raise SystemExit(f"Version mismatch in {source} ({target.name}): found {found}, expected {spelled}")
+
+
 def sync_target(root: Path, target: VersionTarget, version: str) -> None:
     path = target.path(root)
     text, match = _single_match(path, target.pattern)
@@ -132,11 +151,45 @@ def sync_target(root: Path, target: VersionTarget, version: str) -> None:
 
 def check_target(root: Path, target: VersionTarget, expected: str) -> None:
     path = target.path(root)
-    _, match = _single_match(path, target.pattern)
-    found = _version_from_match(match)
-    expected = target.spelled(expected)
-    if found != expected:
-        raise SystemExit(f"Version mismatch in {path} ({target.name}): found {found}, expected {expected}")
+    _check_target_text(_read_text(path), str(path), target, expected)
+
+
+def read_staged_texts(paths: Sequence[Path], root: Path = ROOT) -> dict[Path, str]:
+    specs = "".join(f":{path.as_posix()}\n" for path in paths).encode("utf-8")
+    completed = subprocess.run(
+        ["git", "cat-file", "--batch"],
+        cwd=root,
+        input=specs,
+        capture_output=True,
+        check=False,
+    )
+    if completed.returncode != 0:
+        detail = completed.stderr.decode("utf-8", errors="replace").strip()
+        raise SystemExit(f"Failed to read staged files from Git: {detail}")
+
+    data = completed.stdout
+    offset = 0
+    staged: dict[Path, str] = {}
+    for path in paths:
+        nl = data.find(b"\n", offset)
+        if nl == -1:
+            raise SystemExit(f"Unexpected end of git cat-file output while reading staged {path.as_posix()}")
+        header = data[offset:nl].decode("utf-8", errors="replace")
+        offset = nl + 1
+        parts = header.split()
+        if len(parts) != 3 or parts[1] != "blob":
+            raise SystemExit(f"Staged file not found in Git index: {path.as_posix()}")
+        size = int(parts[2])
+        end = offset + size
+        if end > len(data) or data[end : end + 1] != b"\n":
+            raise SystemExit(f"Corrupt git cat-file output while reading staged {path.as_posix()}")
+        blob = data[offset:end]
+        offset = end + 1
+        try:
+            staged[path] = blob.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise SystemExit(f"Staged file is not valid UTF-8: {path.as_posix()}") from exc
+    return staged
 
 
 def sync_version(version: str, root: Path = ROOT) -> None:
@@ -149,6 +202,21 @@ def verify_version(version: str, root: Path = ROOT) -> None:
         check_target(root, target, version)
 
 
+def verify_staged_version(root: Path = ROOT) -> str:
+    targets = version_targets()
+    version_path = Path("VERSION")
+    staged = read_staged_texts((version_path, *(target.relative_path for target in targets)), root=root)
+    version = _parse_version(staged[version_path], "staged VERSION")
+    for target in targets:
+        _check_target_text(
+            staged[target.relative_path],
+            f"staged {target.relative_path.as_posix()}",
+            target,
+            version,
+        )
+    return version
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     mode = parser.add_mutually_exclusive_group()
@@ -158,7 +226,15 @@ def main() -> None:
         action="store_true",
         help="Print repository-relative files updated or regenerated by version sync.",
     )
+    parser.add_argument(
+        "--staged",
+        action="store_true",
+        help="With --check, verify the versions staged in the Git index instead of the working tree.",
+    )
     args = parser.parse_args()
+
+    if args.staged and not args.check:
+        parser.error("--staged requires --check")
 
     if args.print_targets:
         print("VERSION")
@@ -166,11 +242,17 @@ def main() -> None:
             print(target.relative_path.as_posix())
         return
 
-    version = read_version()
     if args.check:
+        if args.staged:
+            version = verify_staged_version()
+            print(f"OK: staged package versions match {version}")
+            return
+        version = read_version()
         verify_version(version)
         print(f"OK: package versions match {version}")
         return
+
+    version = read_version()
     sync_version(version)
     verify_version(version)
     print(f"Updated package versions to {version}")

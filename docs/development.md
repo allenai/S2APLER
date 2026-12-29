@@ -96,9 +96,11 @@ uv run --no-project python scripts/sync_version.py
 uv sync --extra dev
 ```
 
-- When `VERSION` is staged, the pre-commit hook checks the versions without
-  syncing the project environment. If they differ, it runs steps 2 and 3
-  and stages the updated files.
+- When `VERSION` is staged, the pre-commit hook checks the staged versions
+  without syncing the project environment. If the working tree already matches
+  `VERSION` while the staged index does not (or `VERSION` has unstaged edits),
+  the hook rejects the commit. Otherwise it runs steps 2 and 3 and stages the
+  updated files.
 - `scripts/sync_version.py` rewrites `pyproject.toml`, `s2apler_rust/Cargo.toml`, and the
   package entries in `s2apler_rust/Cargo.lock` and `uv.lock`. Cargo spells pre-releases
   `0.3.0-beta.1` where Python uses `0.3.0b1`.

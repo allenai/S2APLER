@@ -9,10 +9,22 @@ if ! git diff --cached --name-only --diff-filter=ACM | grep -qx "VERSION"; then
   exit 0
 fi
 
-# The version script uses only the standard library. Avoid building the native
-# extension until the manifests and lockfiles describe the new version.
-if uv run --no-project python scripts/sync_version.py --check; then
+# The version script uses only the standard library. Check the staged index first
+# so matching staged commits skip rebuilding the native extension, while unstaged
+# manifest updates cannot slip past a staged VERSION bump.
+if uv run --no-project python scripts/sync_version.py --check --staged; then
   exit 0
+fi
+
+if ! git diff --quiet -- VERSION; then
+  echo "VERSION has unstaged changes; stage or revert VERSION before committing." >&2
+  exit 1
+fi
+
+if uv run --no-project python scripts/sync_version.py --check >/dev/null 2>&1; then
+  echo "Working tree versions already match VERSION, but the staged index is out of sync." >&2
+  echo "Stage the updated manifests and lockfiles before committing." >&2
+  exit 1
 fi
 
 VERSION_TARGETS="$(uv run --no-project python scripts/sync_version.py --print-targets)"
