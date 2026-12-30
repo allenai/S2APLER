@@ -1,7 +1,36 @@
+import subprocess
+import sys
 import unittest
 
 from s2apler.consts import CLUSTER_SEEDS_LOOKUP
 from s2apler.data import PDData
+
+
+def test_inference_preprocessing_skips_training_imports():
+    """Ordinary paper inputs need neither a dataframe nor the training splitter."""
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import sys
+from s2apler.data import PDData
+from s2apler.text import prefix_dist
+
+data = PDData(
+    papers={"1": {"title": "A", "venue": "Venue", "authors": [], "block": "a"}},
+    name="example",
+    mode="inference",
+)
+assert data.get_blocks() == {"a": ["1"]}
+assert prefix_dist("test", "testing") == 0.0
+assert "sklearn" not in sys.modules
+assert "pandas" not in sys.modules
+""",
+        ],
+        check=True,
+        timeout=60,
+    )
 
 
 class TestData(unittest.TestCase):
