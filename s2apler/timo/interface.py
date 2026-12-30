@@ -39,7 +39,13 @@ class Paper(BaseModel):
     source: Optional[str] = Field(required=False)
     block: Optional[str] = Field(required=False)
     source_uris: Optional[List[str]] = Field(default=None)
-    allow_merge_distinct_ids: Optional[bool] = Field(default=None)
+    allow_merge_distinct_ids: Optional[bool] = Field(
+        default=None,
+        description="Per-record rule for records from the same normalized source with different source_ids. "
+        "true on either record lifts the distinct-ID restriction for that pair; false enforces "
+        "it even for a source outside the publisher list; null uses the publisher list. "
+        "See 'Inference constraints' in README.md.",
+    )
 
     @validator("source_uris", pre=True)
     def _validate_source_uris(cls, value: object) -> object:

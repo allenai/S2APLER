@@ -12,7 +12,7 @@ from sklearn.preprocessing import LabelEncoder
 
 from s2apler.consts import LARGE_DISTANCE
 from s2apler.data import PDData, _work_doi, normalize_doi
-from s2apler.featurizer import FeaturizationInfo
+from s2apler.featurizer import FeaturizationInfo, _set_global_dataset, _single_pair_featurize
 from s2apler.model import Clusterer, _join_clusters_by_ids, load_clusterer
 from s2apler.text import is_publisher, source_key
 
@@ -216,6 +216,60 @@ class TestPublisherNormalization:
         assert not is_publisher("MAG")
         assert not is_publisher("Unpaywall")
         assert not is_publisher("Dynamic:Unpaywall")
+
+    @pytest.mark.parametrize(
+        "source_a, source_b, flag_a, flag_b, disallowed",
+        [
+            # Prod spells the static "Uchicago" entry "UChicago" and sends SCIELO as "Dynamic:SCIELO".
+            ("UChicago", "UChicago", None, None, True),
+            ("UChicago", "Uchicago", None, None, True),
+            ("Dynamic:SCIELO", "Dynamic:SCIELO", None, None, True),
+            ("Dynamic:Sage", "Sage", None, None, True),
+            ("Sage", "Sage", None, None, True),
+            # Explicit caller policy overrides the static list in both directions.
+            ("UChicago", "UChicago", True, None, False),
+            ("Sage", "Sage", None, True, False),
+            ("Dynamic:NewPress", "Dynamic:NewPress", False, False, True),
+            ("Dynamic:NewPress", "Dynamic:NewPress", None, None, False),
+            # Different sources or a non-publisher never trigger the rule.
+            ("UChicago", "Sage", None, None, False),
+            ("MAG", "MAG", None, None, False),
+        ],
+    )
+    def test_pre_clustering_constraint_matches_publisher_policy(self, source_a, source_b, flag_a, flag_b, disallowed):
+        def dataset_for(doi=None):
+            papers = {
+                "a": _paper(
+                    title="Collections", source=source_a, source_id="1", doi=doi, allow_merge_distinct_ids=flag_a
+                ),
+                "b": _paper(
+                    title="Collections", source=source_b, source_id="2", doi=doi, allow_merge_distinct_ids=flag_b
+                ),
+            }
+            return PDData(papers, name="test", mode="inference")
+
+        dataset = dataset_for()
+        expected = LARGE_DISTANCE if disallowed else None
+        assert dataset.get_constraint("a", "b") == expected
+        # The vectorized block path used at inference must agree with get_constraint.
+        values = dataset.constraint_values(["a", "b"], np.array([0]), np.array([1]))
+        assert values[0] == expected if disallowed else np.isnan(values[0])
+        # Shared IDs still take precedence over the distinct-ID rule.
+        assert dataset_for(doi="10.1086/1").get_constraint("a", "b") == 0
+
+    @pytest.mark.parametrize("source, counts, same", [("UChicago", 0, None), ("Sage", 2, 1)])
+    def test_featurizer_publisher_features_stay_exact_case(self, source, counts, same):
+        # The LightGBM model was trained on exact-case PUBLISHER_SOURCES features, under which
+        # "UChicago" is not a publisher; only the constraint rules normalize sources.
+        papers = {
+            "a": _paper(title="Collections", source=source, source_id="1"),
+            "b": _paper(title="Collections", source=source, source_id="2"),
+        }
+        dataset = PDData(papers, name="test", mode="inference")
+        _set_global_dataset(dataset.papers)
+        features = _single_pair_featurize(("a", "b"))[0]
+        assert features[-2] == counts
+        assert np.isnan(features[-1]) if same is None else features[-1] == same
 
     def test_allow_merge_distinct_ids_policy_and_timo_schema(self):
         from s2apler.timo.interface import Instance

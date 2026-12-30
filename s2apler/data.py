@@ -31,7 +31,6 @@ from s2apler.text import (
     NAME_PREFIXES,
     A_THROUGH_Z,
     PDF_SOURCES,
-    PUBLISHER_SOURCES,
     is_publisher,
     source_key,
     is_correction_notice,
@@ -370,14 +369,19 @@ def _is_boilerplate_title(title: Optional[str]) -> bool:
     return norm.startswith(_BOILERPLATE_PREFIXES)
 
 
-def _publisher_conflict(p1: "Paper", p2: "Paper") -> bool:
-    """Same strict publisher (case-insensitive / Dynamic:-normalized / explicit policy) with distinct source IDs."""
+def _same_strict_source(p1: "Paper", p2: "Paper") -> bool:
+    """Same source (case-insensitive, Dynamic:-normalized) under a distinct-ID policy neither record opts out of."""
     key = source_key(p1.source)
     if not key or key != source_key(p2.source):
         return False
     if p1.allow_merge_distinct_ids is True or p2.allow_merge_distinct_ids is True:
         return False
-    if not (_is_strict_publisher(p1) or _is_strict_publisher(p2)):
+    return _is_strict_publisher(p1) or _is_strict_publisher(p2)
+
+
+def _publisher_conflict(p1: "Paper", p2: "Paper") -> bool:
+    """Same strict publisher (case-insensitive / Dynamic:-normalized / explicit policy) with distinct source IDs."""
+    if not _same_strict_source(p1, p2):
         return False
     sid1 = p1.source_id.strip() if isinstance(p1.source_id, str) else ""
     sid2 = p2.source_id.strip() if isinstance(p2.source_id, str) else ""
@@ -656,11 +660,11 @@ class _BlockConstraints:
         disallow_partners: Optional[Dict[str, Set[str]]] = None,
     ):
         papers = [dataset.papers[str(paper_id)] for paper_id in paper_ids]
-        self.source = _codes([paper.source for paper in papers])
-        self.publisher = np.array(
-            [paper.source in PUBLISHER_SOURCES and paper.allow_merge_distinct_ids is not True for paper in papers],
-            dtype=bool,
-        )
+        # Mirrors _same_strict_source: same normalized source, neither record opts out, and
+        # at least one is strict.
+        self.source = _codes([source_key(paper.source) or None for paper in papers])
+        self.opt_out = np.array([paper.allow_merge_distinct_ids is True for paper in papers], dtype=bool)
+        self.publisher = np.array([_is_strict_publisher(paper) for paper in papers], dtype=bool)
         self.source_id = _codes([paper.source_id for paper in papers])
         self.notice = np.array([paper_id in dataset.correction_notices for paper_id in paper_ids], dtype=bool)
         self.doi = _codes([paper.doi for paper in papers])
@@ -705,9 +709,11 @@ class _BlockConstraints:
             same = (
                 (self.source_id[left] >= 0)
                 & (self.source_id[right] >= 0)
+                & (self.source[left] >= 0)
                 & (self.source[left] == self.source[right])
-                & self.publisher[left]
-                & self.publisher[right]
+                & ~self.opt_out[left]
+                & ~self.opt_out[right]
+                & (self.publisher[left] | self.publisher[right])
                 & (self.source_id[left] != self.source_id[right])
             )
             values[same] = CLUSTER_SEEDS_LOOKUP["disallow"]
@@ -1273,13 +1279,12 @@ class PDData:
         elif (
             paper_1.source_id is not None
             and paper_2.source_id is not None
-            and paper_1.source == paper_2.source
-            and paper_1.source in PUBLISHER_SOURCES
-            and paper_1.allow_merge_distinct_ids is not True
-            and paper_2.allow_merge_distinct_ids is not True
             and paper_1.source_id != paper_2.source_id
+            and _same_strict_source(paper_1, paper_2)
         ):
-            # same source but different ids: can't be the same paper
+            # same strict source but different ids: can't be the same paper. Sources match
+            # case-insensitively without a Dynamic: prefix (prod sends "UChicago" and
+            # "Dynamic:SCIELO"), and explicit allow_merge_distinct_ids overrides the default list.
             return CLUSTER_SEEDS_LOOKUP["disallow"]
         elif (paper_id_1 in self.correction_notices) != (paper_id_2 in self.correction_notices):
             # a correction notice and the paper it corrects share title, authors and venue,

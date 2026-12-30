@@ -180,6 +180,94 @@ those seeds without building the full cross-product. Each new paper joins the cl
 the lowest average distance if it is strictly below `eps`. The remaining papers are clustered
 together with full `predict`, so its memory requirements still apply to that subset.
 
+## Inference constraints
+`PDData` always cleans DOIs and finds container PDFs. The other rules below run when
+`Clusterer.use_default_constraints_as_supervision` is on, as it is by default and in the TIMO
+predictor.
+
+### DOIs and container PDFs
+A DOI is trimmed and lowercased, with any trailing period removed. A resolver prefix such as
+`https://doi.org/` or `dx.doi.org/` is removed and the rest is percent-decoded. A `doi:` or
+`urn:doi:` label is also removed. The DOI is kept only if it has the form
+`10.<digits>[.<digits>...]/<suffix>` and the suffix has no whitespace or control characters.
+Funder IDs (`10.13039/...`), suffixes that repeat the prefix, template placeholders such as
+`%p` or `{{...}}`, and fields that list several DOIs are dropped. A DOI shared by three or
+more records in one block is also dropped when those records look like unrelated works. For a
+suffix of one to four letters under a 4–9 digit registrant, such as `10.1234/abc`, that means
+at least three distinct titles and three distinct first-author surnames. For other DOIs, it
+means at least three different first authors whose titles share almost no words.
+
+A `pdf_hash` is a container, and never forces a merge, in three cases. Its records carry two
+or more different non-arXiv DOIs anywhere in the request. Or at least three of its records
+that are not PDF extractions describe unrelated works. Or a DOI dropped above lists several
+DOIs or differs from another DOI on the same PDF.
+
+### Before clustering
+Pair constraints apply in this order, and the first match wins:
+
+1. Cluster seeds: a `disallow` pair stays apart, and papers in the same `require` cluster
+   merge. With `dont_merge_cluster_seeds` (the default), papers in different `require`
+   clusters stay apart.
+2. A shared DOI, PMID or non-container `pdf_hash` forces a merge. So does a shared source URI
+   with identical titles, unless the DOIs, PMIDs or first-author surnames conflict.
+3. Two records stay apart when their `source` names match (ignoring case and a leading
+   `Dynamic:`), their non-null `source_id`s differ, neither record sets
+   `allow_merge_distinct_ids: true`, and at least one record is strict
+   (`allow_merge_distinct_ids: false`, or unset on a source in `PUBLISHER_SOURCES` in
+   `s2apler/text.py` or SciELO). The pairwise model's publisher features remain exact-case
+   to match the trained model.
+4. A detected correction notice and a record that is not one stay apart.
+
+### After clustering
+Two records conflict in the cases below. None of them applies when the records share a DOI,
+PMID, arXiv ID or source URI. Nor does any apply when both have normalized abstracts of at
+least 200 characters that start with the same 200 characters or have near-identical word sets.
+
+- One record is a correction notice and the other is not.
+- Same source with different IDs: the `source` names match, ignoring case and a leading
+  `Dynamic:`, and the non-blank `source_id`s differ. At least one record must be strict. A
+  record is strict when it sets `allow_merge_distinct_ids: false`. A record that leaves it
+  unset is strict when its source is in `PUBLISHER_SOURCES` or is SciELO. If either record
+  sets `true`, this case does not apply. It also does not apply to identical titles with the
+  same first-author surname. The exception is a title of at most four words when both years
+  are known and at least three years apart.
+- Different DOI suffixes (the part after the first `/`) or different PMIDs. This needs
+  further evidence: the first-author surnames differ, and either both titles have at most four
+  words or the years are at least three years apart. It also counts when both titles have at
+  most four words, the years are at least five years apart, and a first-author surname is
+  missing. Known preprint DOIs, such as bioRxiv, arXiv, SSRN and OSF, are ignored. The
+  `ange.` and `anie.` suffixes of Angewandte Chemie's two editions count as equal.
+- Both titles are generic, such as "Front Matter", "Table of Contents" or "Editorial Board",
+  and the records are not on the same non-container PDF. They must also disagree on the
+  first-author surname, on the year by at least two, on a non-preprint DOI suffix or on the
+  PMID. A different `pdf_hash` also counts unless the first-author surnames match.
+- Both records are running headers with the same title on different PDFs, and their
+  first-author surnames do not match. A running header is a PDF extraction whose title
+  appears on extractions from at least two non-container PDFs in the block. At least two of
+  those PDFs must also carry records with titles that share no words with it, and there must
+  be at least two such titles. An extraction is not treated as a running header when its
+  abstract has at least 200 normalized characters and starts with the same 200 characters as
+  an extraction from another PDF in the block.
+
+Conflicts are used in three places:
+
+- A cluster with a conflict is re-clustered on its own, with conflicting pairs kept apart.
+  This can split the cluster but never merges it with another. Papers in the same `require`
+  seed are never in conflict. Papers that share a DOI, PMID, arXiv ID or `require` seed stay
+  together. So do papers with a shared source URI and identical title whose DOIs, PMIDs and
+  first-author surnames do not conflict.
+- After clustering, clusters that share a DOI, PMID, arXiv ID or non-container `pdf_hash` are
+  joined unless cluster seeds forbid it. A `pdf_hash` join is refused if any pair across the
+  two clusters conflicts, other than papers in the same `require` seed. Joins by the other
+  identifiers do not check for conflicts. After a refused `pdf_hash` join, a titled PDF
+  extraction on that PDF with no DOI, PMID, arXiv ID or seed can still move alone. It joins
+  the cluster of the PDF's non-extraction records, if exactly one cluster holds them and no
+  conflict blocks the move.
+- In incremental prediction, a new paper skips a seeded cluster if it conflicts with any
+  member. It may still join when it shares a DOI, PMID or arXiv ID with a member. It may also
+  join when it shares a source URI and identical title with a member whose DOI, PMID and
+  first-author surname do not conflict.
+
 ## Licensing
 The code in this repo is released under the Apache 2.0 license (license included in the repo. The dataset is released under ODC-BY (included in S3 bucket with the data). We would also like to acknowledge that some of the affiliations data comes directly from the Microsoft Academic Graph (https://aka.ms/msracad).
 
