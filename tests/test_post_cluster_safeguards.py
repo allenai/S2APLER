@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import warnings
+from itertools import permutations
 
 import numpy as np
 import pytest
@@ -709,6 +710,32 @@ class TestGuardedIdJoinAndHeaders:
             frozenset({"pub1", "unp1", "pdf1"}),
             frozenset({"pub2", "unp2", "pdf2"}),
         }
+
+    @pytest.mark.parametrize("order", list(permutations("abcd")))
+    def test_pmid_and_pdf_zero_ties_cannot_rejoin_conflicting_articles(self, order):
+        # Two articles with conflicting DOIs (distinct authors, short titles) are each tied by a
+        # shared pdf_hash to one of two records sharing a PMID. Constraints put all three links at
+        # exactly 0, so refinement must keep the PMID pair whole; splitting it lets the PMID join
+        # put both articles back in one cluster.
+        records = {
+            "a": _paper(
+                title="Flux in thin films", authors=[("A", "Lee")], year=None, doi="10.1234/a", pdf_hash="left"
+            ),
+            "b": _paper(
+                title="Sailing across the ocean", authors=[("B", "Khan")], year=None, doi="10.1234/b", pdf_hash="right"
+            ),
+            "c": _paper(title="Study", year=None, pmid="7", pdf_hash="left"),
+            "d": _paper(title="Study", year=None, pmid="7", pdf_hash="right"),
+        }
+        dataset = PDData({key: records[key] for key in order}, name="test", mode="inference")
+        assert dataset.has_post_cluster_conflict("a", "b")
+        groups = _cluster_with_dists(
+            dataset,
+            {("a", "c"): 0.0, ("b", "d"): 0.0, ("c", "d"): 0.0, ("a", "b"): 1.0, ("a", "d"): 1.0, ("b", "c"): 1.0},
+        )
+        assert sorted(map(len, groups)) == [1, 3]
+        assert not any({"a", "b"} <= g for g in groups)
+        assert any({"c", "d"} <= g for g in groups)
 
 
 class _ConstantClassifier:
