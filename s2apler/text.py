@@ -80,6 +80,8 @@ PUBLISHER_SOURCES = {
     "SpringerNature",
     "TaylorAndFrancis",
     "Thieme",
+    # Callers send "UChicago". The featurizer matches this set exactly, and the model was trained that way,
+    # so keep the spelling; rules use is_publisher()/source_key(), which match case-insensitively.
     "Uchicago",
     "Wiley",
     "HumanGeneratedMetadata",  # Not a publisher, but is high quality and source papers with the same source ID

@@ -18,6 +18,9 @@ def crafted_dataset(seed=0):
     """Two blocks whose papers share IDs, URIs, titles and sources often, so rules collide."""
     rng = random.Random(seed)
     publishers = sorted(PUBLISHER_SOURCES)[:2]
+    # Spellings that must match the static list case-insensitively and without a Dynamic: prefix,
+    # plus a source only an explicit allow_merge_distinct_ids=False makes strict.
+    variants = [publishers[0].lower(), f"Dynamic:{publishers[1]}", "UChicago", "Uchicago", "Dynamic:NewPress"]
     papers = {}
     for k in range(60):
         papers[str(k)] = {
@@ -29,11 +32,12 @@ def crafted_dataset(seed=0):
             "doi": rng.choice([None, None, "10.1/a", "10.1/b", "https://doi.org/10.1/A"]),
             "pmid": rng.choice([None, None, "1", "2", " "]),
             "pdf_hash": rng.choice([None, "h1", "h2", "h3"]),
-            "source": rng.choice(publishers + ["Grobid", None]),
+            "source": rng.choice(publishers + variants + ["Grobid", None]),
             "source_id": rng.choice([None, "s1", "s2", ""]),
             "source_uris": rng.choice([None, ["u1"], ["u1", "u2"], ["u3"]]),
             "block": "b1" if k < 40 else "b2",
             "arxiv_id": rng.choice([None, None, "2512.13961", "2512.13961V2", "2401.00001"]),
+            "allow_merge_distinct_ids": rng.choice([None, None, None, True, False]),
         }
     # A PDF that no two DOIs share, so its hash forces merges.
     for k in [10, 11, 12, 41, 42]:
