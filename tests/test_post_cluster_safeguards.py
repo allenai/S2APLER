@@ -711,6 +711,78 @@ class TestGuardedIdJoinAndHeaders:
             frozenset({"pub2", "unp2", "pdf2"}),
         }
 
+    def test_pdf_extraction_stays_with_arxiv_and_its_doi_copy(self):
+        # The extraction conflicts with another PDF's running header. Joining the DOI
+        # pair first lets that header join the pair before the extraction can.
+        papers = {
+            "a": _paper(title="Proceedings", source="Grobid", pdf_hash="other"),
+            "b": _paper(title="Proceedings", source="ScienceParsePlus", pdf_hash="own"),
+            "c": _paper(title="Synthetic Waves", source="ArXiv", pdf_hash="own", doi="10.1234/waves"),
+            "d": _paper(title="Synthetic Waves", source="Index", doi="10.1234/waves"),
+            "e": _paper(title="Synthetic Particles", source="Index", pdf_hash="other"),
+        }
+        dataset = PDData(papers, name="test", mode="inference")
+        assert dataset.has_post_cluster_conflict("a", "b")
+        groups = _cluster_with_dists(
+            dataset,
+            {
+                ("a", "b"): 0.1,
+                ("a", "c"): 0.05,
+                ("a", "d"): 0.05,
+                ("b", "c"): 0.0,
+                ("b", "d"): 0.3,
+                ("c", "d"): 0.0,
+            },
+        )
+        assert groups == {frozenset({"a", "e"}), frozenset({"b", "c", "d"})}
+
+    def test_pdf_extraction_beats_competing_match_to_publisher_doi_group(self):
+        # The publisher's two DOI copies are uneven matches to the extraction.
+        # A competing record fits their average better but conflicts with the extraction.
+        papers = {
+            "a": _paper(title="Contents", source="Index", year=2015),
+            "b": _paper(title="Synthetic Optics", source="Wiley", pdf_hash="own", doi="10.1234/optics"),
+            "c": _paper(title="Contents", source="MergedPDFExtraction", pdf_hash="own"),
+            "d": _paper(title="Synthetic Optics", source="Crossref", doi="10.1234/optics"),
+            "e": _paper(title="Synthetic Optics", source="Index", doi="10.1234/optics"),
+        }
+        dataset = PDData(papers, name="test", mode="inference")
+        assert dataset.has_post_cluster_conflict("a", "c")
+        groups = _cluster_with_dists(
+            dataset,
+            {
+                ("a", "b"): 0.25,
+                ("a", "c"): 0.1,
+                ("a", "d"): 0.25,
+                ("a", "e"): 0.25,
+                ("b", "c"): 0.0,
+                ("b", "d"): 0.0,
+                ("b", "e"): 0.0,
+                ("c", "d"): 0.02,
+                ("c", "e"): 0.87,
+                ("d", "e"): 0.0,
+            },
+        )
+        assert groups == {frozenset({"a"}), frozenset({"b", "c", "d", "e"})}
+
+    def test_conflicting_headers_cannot_lose_both_pdf_matches_to_an_anchor_merge(self):
+        # Both DOI pairs close and join each other before either extraction joins.
+        # Reattaching the extractions afterwards would leave one behind.
+        papers = {
+            "a": _paper(title="Synthetic Waves", source="Index", doi="10.1234/waves", pdf_hash="left"),
+            "b": _paper(title="Synthetic Waves", source="Crossref", doi="10.1234/waves"),
+            "c": _paper(title="Synthetic Optics", source="Index", doi="10.1234/optics", pdf_hash="right"),
+            "d": _paper(title="Synthetic Optics", source="Crossref", doi="10.1234/optics"),
+            "x": _paper(title="Proceedings", source="ScienceParsePlus", pdf_hash="left"),
+            "y": _paper(title="Proceedings", source="ScienceParsePlus", pdf_hash="right"),
+        }
+        dataset = PDData(papers, name="test", mode="inference")
+        assert dataset.has_post_cluster_conflict("x", "y")
+        distances = {(a, b): 0.05 for a in "ab" for b in "cd"}
+        distances.update({("a", "b"): 0.0, ("c", "d"): 0.0, ("a", "x"): 0.0, ("c", "y"): 0.0})
+        distances.update({("b", "x"): 0.2, ("d", "y"): 0.2, ("x", "y"): 0.1})
+        assert _cluster_with_dists(dataset, distances) == {frozenset("abx"), frozenset("cdy")}
+
     @pytest.mark.parametrize("order", list(permutations("abcd")))
     def test_pmid_and_pdf_zero_ties_cannot_rejoin_conflicting_articles(self, order):
         # Two articles with conflicting DOIs (distinct authors, short titles) are each tied by a
@@ -727,15 +799,25 @@ class TestGuardedIdJoinAndHeaders:
             "c": _paper(title="Study", year=None, pmid="7", pdf_hash="left"),
             "d": _paper(title="Study", year=None, pmid="7", pdf_hash="right"),
         }
-        dataset = PDData({key: records[key] for key in order}, name="test", mode="inference")
-        assert dataset.has_post_cluster_conflict("a", "b")
+        # predict sorts by paper ID, so vary the IDs to exercise all linkage orders.
+        ids = dict(zip(order, "0123"))
+        dataset = PDData({ids[key]: records[key] for key in order}, name="test", mode="inference")
+        assert dataset.has_post_cluster_conflict(ids["a"], ids["b"])
+        distances = {
+            ("a", "c"): 0.0,
+            ("b", "d"): 0.0,
+            ("c", "d"): 0.0,
+            ("a", "b"): 1.0,
+            ("a", "d"): 1.0,
+            ("b", "c"): 1.0,
+        }
         groups = _cluster_with_dists(
             dataset,
-            {("a", "c"): 0.0, ("b", "d"): 0.0, ("c", "d"): 0.0, ("a", "b"): 1.0, ("a", "d"): 1.0, ("b", "c"): 1.0},
+            {(ids[x], ids[y]): distance for (x, y), distance in distances.items()},
         )
         assert sorted(map(len, groups)) == [1, 3]
-        assert not any({"a", "b"} <= g for g in groups)
-        assert any({"c", "d"} <= g for g in groups)
+        assert not any({ids["a"], ids["b"]} <= g for g in groups)
+        assert any({ids["c"], ids["d"]} <= g for g in groups)
 
 
 class _ConstantClassifier:

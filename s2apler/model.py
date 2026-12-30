@@ -563,7 +563,8 @@ def _refine_conflicting_clusters(
         # breaks those ties by position, so a group member could pair with an outsider first and the
         # group would split, only for the shared identifier to rejoin the halves, conflict included.
         # Nudging those zeros above 0 lets every must-link group close before anything else joins.
-        sub_dists[(sub_dists == 0.0) & ~must_link] = _MUST_LINK_TIE_BREAK
+        ties = (sub_dists == 0.0) & ~must_link
+        sub_dists[ties] = _MUST_LINK_TIE_BREAK
 
         sub_model = make_cluster_model()
         raw_eps = getattr(sub_model, "eps", None)
@@ -578,9 +579,55 @@ def _refine_conflicting_clusters(
             sub_offset = a * m - a * (a + 1) // 2 + (b - a - 1)
             sub_dists[sub_offset] = disallow
 
+        # Once the work IDs close, average linkage can dilute a PDF-only copy's
+        # single exact match. Track only unseeded copies with one possible work.
+        pdf_anchors: Dict[str, Set[int]] = defaultdict(set)
+        for i, pid in enumerate(member_pids):
+            paper = dataset.papers[pid]
+            if paper.pdf_hash and paper.source not in PDF_SOURCES:
+                pdf_anchors[paper.pdf_hash].add(_id_find(i))
+        supervised = set(require_seeds)
+        supervised.update(pid for pair in chain(disallow_pairs, partial_supervision) for pid in pair)
+        pdf_matches: Dict[int, Tuple[int, np.ndarray]] = {}
+        for x, pid in enumerate(member_pids):
+            paper = dataset.papers[pid]
+            if pid in supervised or paper.source not in PDF_SOURCES or paper.doi or paper.pmid or paper.arxiv_id:
+                continue
+            pdf = paper.pdf_hash
+            if not pdf or pdf in dataset.multi_doi_pdf_hashes or len(pdf_anchors[pdf]) != 1:
+                continue
+            group = id_groups[next(iter(pdf_anchors[pdf]))]
+            if len(group) < 2 or len(id_groups[_id_find(x)]) != 1:
+                continue
+            members = np.asarray(group)
+            offsets = condensed_offsets(np.minimum(x, members), np.maximum(x, members), m)
+            if np.all(sub_dists[offsets] < LARGE_DISTANCE) and any(
+                dataset.papers[member_pids[i]].pdf_hash == pdf and ties[o] for i, o in zip(group, offsets)
+            ):
+                pdf_matches[x] = (group[0], offsets)
+
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", category=EfficiencyWarning)
-            sub_model.fit(sub_dists)
+            sub_model.fit(sub_dists.copy() if pdf_matches else sub_dists)
+            if pdf_matches:
+                # A conflict blocks the later PDF join if the competing record
+                # joined the anchor, or if two conflicting copies' anchors joined.
+                blocked = set()
+                for a, b in conflicts:
+                    for x, other in ((a, b), (b, a)):
+                        if x not in pdf_matches:
+                            continue
+                        anchor, _ = pdf_matches[x]
+                        other_anchor = pdf_matches[other][0] if other in pdf_matches else other
+                        if sub_model.labels_[anchor] in (sub_model.labels_[other], sub_model.labels_[other_anchor]):
+                            blocked.add(x)
+                # Retry with the match spread across the whole work, still
+                # behind direct IDs and without overriding a disallow.
+                for x in blocked:
+                    _, offsets = pdf_matches[x]
+                    sub_dists[offsets] = _MUST_LINK_TIE_BREAK
+                if blocked:
+                    sub_model.fit(sub_dists)
         sub_labels = [int(x) for x in sub_model.labels_]
         if len(set(sub_labels)) <= 1:
             continue
