@@ -76,8 +76,10 @@ def reference_distances(clusterer, block_dict, dataset, partial_supervision, inc
     return out
 
 
-@pytest.mark.parametrize("n", [0, 1, 2, 3, 7, 40])
-@pytest.mark.parametrize("max_pairs", [1, 5, 1000])
+@pytest.mark.parametrize(
+    ("n", "max_pairs"),
+    [(n, size) for n in (0, 1, 2, 3, 7, 40) for size in (1, 5, 1000)] + [(100, 1025), (100, 4950), (1100, 1050)],
+)
 def test_pair_chunks_cover_the_condensed_order(n, max_pairs):
     chunks = list(_condensed_pair_chunks(n, max_pairs))
     left = np.concatenate([c[0] for c in chunks]) if chunks else np.array([], dtype=int)
