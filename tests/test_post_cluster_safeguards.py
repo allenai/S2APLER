@@ -787,6 +787,51 @@ class TestGuardedIdJoinAndHeaders:
         }
         _check_all_orders(papers, distances, {frozenset("abx"), frozenset("y")})
 
+    def test_conflicting_copies_on_different_pdfs_of_one_work_keep_closer_match(self):
+        # Two PDFs belong to the same DOI group, each with a conflicting extraction.
+        # Comparing anchor group roots keeps the closer first-fit match across all orders.
+        papers = {
+            "a": _paper(doi="10.1234/work", pdf_hash="p1"),
+            "b": _paper(doi="10.1234/work", pdf_hash="p2"),
+            "x": _paper(title="Contents", source="Grobid", pdf_hash="p1"),
+            "y": _paper(title="Contents", source="Grobid", pdf_hash="p2"),
+        }
+        distances = {
+            ("a", "b"): 0.0,
+            ("a", "x"): 0.0,
+            ("b", "y"): 0.0,
+            ("b", "x"): 0.1,
+            ("a", "y"): 0.8,
+            ("x", "y"): 0.2,
+        }
+        _check_all_orders(papers, distances, {frozenset("abx"), frozenset("y")})
+
+    def test_conflicting_sibling_on_same_pdf_does_not_trigger_order_dependent_retry(self):
+        # When a closer conflicting sibling for the same work already won the first fit
+        # alongside an outside conflict partner, do not retry and evict the closer sibling.
+        papers = {
+            "a": _paper(doi="10.1234/work", pdf_hash="own"),
+            "b": _paper(doi="10.1234/work"),
+            "x": _paper(
+                title="Contents", source="Grobid", source_id="x", pdf_hash="own", allow_merge_distinct_ids=False
+            ),
+            "w": _paper(source="Grobid", source_id="w", pdf_hash="own", allow_merge_distinct_ids=False),
+            "y": _paper(title="Contents", source="Index", year=2015),
+        }
+        distances = {
+            ("a", "b"): 0.0,
+            ("a", "x"): 0.0,
+            ("a", "w"): 0.0,
+            ("x", "w"): 0.0,
+            ("b", "w"): 0.1,
+            ("b", "x"): 0.9,
+            ("a", "y"): 0.1,
+            ("b", "y"): 0.1,
+            ("w", "y"): 0.1,
+            ("x", "y"): 0.1,
+        }
+        _check_all_orders(papers, distances, {frozenset("abwy"), frozenset("x")})
+
     @pytest.mark.parametrize("source", ["Index", "MergedPDFExtraction"])
     @pytest.mark.parametrize("own_id", [False, True])
     def test_pdf_retry_keeps_nonconflicting_copies_with_the_work(self, source, own_id):

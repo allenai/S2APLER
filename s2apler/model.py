@@ -399,7 +399,7 @@ def _cluster_conflict_pairs(
 
 def _retry_blocked_pdf_matches(
     labels: List[int],
-    matches: Dict[int, Tuple[int, np.ndarray]],
+    matches: Dict[int, Tuple[int, int, np.ndarray]],
     conflicts: List[Tuple[int, int]],
     distances: np.ndarray,
     make_cluster_model: Any,
@@ -407,25 +407,32 @@ def _retry_blocked_pdf_matches(
     dataset: PDData,
 ) -> List[int]:
     """Retry only when a conflicting record joined a PDF copy's anchor."""
+    # Never override a first-fit winner when a conflicting copy for the same work-ID
+    # group already sits in the anchor's cluster.
+    rival_won: Set[int] = set()
     blocked: Set[int] = set()
     for a, b in conflicts:
         for x, other in ((a, b), (b, a)):
             if x not in matches:
                 continue
-            anchor, _ = matches[x]
-            # Let the original distances decide between incompatible copies of one work.
-            if other in matches and matches[other][0] == anchor:
+            root, anchor, _ = matches[x]
+            if other in matches and matches[other][0] == root:
+                if labels[anchor] == labels[other]:
+                    rival_won.add(x)
                 continue
             if labels[anchor] == labels[other]:
                 blocked.add(x)
+    blocked -= rival_won
     if not blocked:
         return labels
 
-    # Copies of the same PDF must get the same match to the whole work. Otherwise
-    # a sibling can join first and dilute the match again under average linkage.
+    # Copies of the same PDF must get the same match to the whole work unless they
+    # conflict with a blocked copy. Otherwise a non-conflicting sibling can join first
+    # and dilute the match again under average linkage.
     blocked_pdfs = {dataset.papers[member_pids[x]].pdf_hash for x in blocked}
-    for x, (_, offsets) in matches.items():
-        if dataset.papers[member_pids[x]].pdf_hash in blocked_pdfs:
+    partners = {other for a, b in conflicts for x, other in ((a, b), (b, a)) if x in blocked}
+    for x, (_, _, offsets) in matches.items():
+        if dataset.papers[member_pids[x]].pdf_hash in blocked_pdfs and x not in partners:
             distances[offsets] = _MUST_LINK_TIE_BREAK
     retry_model = make_cluster_model()
     retry_model.fit(distances)
@@ -433,8 +440,7 @@ def _retry_blocked_pdf_matches(
 
     # Don't evict unrelated, ID-less records from an anchor's original cluster
     # just to accommodate a noisy extraction (for example, a running header).
-    partners = {other for a, b in conflicts for x, other in ((a, b), (b, a)) if x in blocked}
-    for anchor in {matches[x][0] for x in blocked}:
+    for anchor in {matches[x][1] for x in blocked}:
         for i, pid in enumerate(member_pids):
             if labels[i] != labels[anchor] or retry[i] == retry[anchor] or i in partners:
                 continue
@@ -635,7 +641,7 @@ def _refine_conflicting_clusters(
             paper = dataset.papers[pid]
             if paper.pdf_hash and paper.source not in PDF_SOURCES:
                 pdf_anchors[paper.pdf_hash].add(_id_find(i))
-        pdf_matches: Dict[int, Tuple[int, np.ndarray]] = {}
+        pdf_matches: Dict[int, Tuple[int, int, np.ndarray]] = {}
         for x, pid in enumerate(member_pids):
             paper = dataset.papers[pid]
             if pid in supervised or paper.source not in PDF_SOURCES or paper.doi or paper.pmid or paper.arxiv_id:
@@ -643,7 +649,8 @@ def _refine_conflicting_clusters(
             pdf = paper.pdf_hash
             if not pdf or pdf in dataset.multi_doi_pdf_hashes or len(pdf_anchors[pdf]) != 1:
                 continue
-            group = id_groups[next(iter(pdf_anchors[pdf]))]
+            root = next(iter(pdf_anchors[pdf]))
+            group = id_groups[root]
             if len(group) < 2 or len(id_groups[_id_find(x)]) != 1:
                 continue
             members = np.asarray(group)
@@ -654,7 +661,7 @@ def _refine_conflicting_clusters(
             # since supervision can keep other members of this group apart.
             for i, offset in zip(group, offsets):
                 if dataset.papers[member_pids[i]].pdf_hash == pdf and ties[offset]:
-                    pdf_matches[x] = (i, offsets)
+                    pdf_matches[x] = (root, i, offsets)
                     break
 
         with warnings.catch_warnings():
