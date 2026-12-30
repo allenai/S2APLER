@@ -47,6 +47,9 @@ logger = logging.getLogger("s2apler")
 
 _MAX_INFERENCE_PAIRS = 65_536
 
+# Distance given to zero-distance pairs outside a must-link group when refining a conflicting cluster.
+_MUST_LINK_TIE_BREAK = 1e-9
+
 # The paper order each live distance matrix from make_distance_matrices was built over, by
 # id(). predict reads a matrix by position, so it checks this order against its own.
 _MATRIX_PAPER_ORDER: Dict[int, Tuple[str, ...]] = {}
@@ -540,6 +543,7 @@ def _refine_conflicting_clusters(
         if not propagated_conflicts:
             continue
 
+        must_link = np.zeros(len(sub_dists), dtype=bool)
         for group in id_groups.values():
             if len(group) < 2:
                 continue
@@ -553,6 +557,13 @@ def _refine_conflicting_clusters(
                         continue
                 sub_offset = x * m - x * (x + 1) // 2 + (y - x - 1)
                 sub_dists[sub_offset] = 0.0
+                must_link[sub_offset] = True
+
+        # Other pairs can also sit at exactly 0 (a shared pdf_hash "require" constraint). Linkage
+        # breaks those ties by position, so a group member could pair with an outsider first and the
+        # group would split, only for the shared identifier to rejoin the halves, conflict included.
+        # Nudging those zeros above 0 lets every must-link group close before anything else joins.
+        sub_dists[(sub_dists == 0.0) & ~must_link] = _MUST_LINK_TIE_BREAK
 
         sub_model = make_cluster_model()
         raw_eps = getattr(sub_model, "eps", None)
