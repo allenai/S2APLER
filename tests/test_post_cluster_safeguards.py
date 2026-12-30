@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 import warnings
-from itertools import permutations
+from itertools import combinations, permutations
 
 import numpy as np
 import pytest
@@ -14,7 +14,7 @@ from sklearn.preprocessing import LabelEncoder
 from s2apler.consts import LARGE_DISTANCE
 from s2apler.data import PDData, _work_doi, normalize_doi
 from s2apler.featurizer import FeaturizationInfo, _set_global_dataset, _single_pair_featurize
-from s2apler.model import Clusterer, _join_clusters_by_ids, load_clusterer
+from s2apler.model import Clusterer, FastCluster, _join_clusters_by_ids, _refine_conflicting_clusters, load_clusterer
 from s2apler.text import is_publisher, source_key
 
 
@@ -70,6 +70,17 @@ def _cluster_with_dists(dataset: PDData, pairwise: dict[tuple[str, str], float],
         partial_supervision=partial_supervision or {},
     )
     return {frozenset(g) for g in clusters.values()}
+
+
+def _check_all_orders(
+    papers: dict[str, dict], distances: dict[tuple[str, str], float], expected: set[frozenset[str]]
+) -> None:
+    # predict sorts by ID, so permuting the input dictionary alone never changes linkage order.
+    for order in permutations(papers):
+        ids = {key: str(i) for i, key in enumerate(order)}
+        dataset = PDData({ids[key]: papers[key] for key in order}, name="test", mode="inference")
+        groups = _cluster_with_dists(dataset, {(ids[x], ids[y]): d for (x, y), d in distances.items()})
+        assert groups == {frozenset(ids[x] for x in group) for group in expected}, order
 
 
 class TestDoiHygiene:
@@ -721,24 +732,20 @@ class TestGuardedIdJoinAndHeaders:
             "d": _paper(title="Synthetic Waves", source="Index", doi="10.1234/waves"),
             "e": _paper(title="Synthetic Particles", source="Index", pdf_hash="other"),
         }
-        dataset = PDData(papers, name="test", mode="inference")
-        assert dataset.has_post_cluster_conflict("a", "b")
-        groups = _cluster_with_dists(
-            dataset,
-            {
-                ("a", "b"): 0.1,
-                ("a", "c"): 0.05,
-                ("a", "d"): 0.05,
-                ("b", "c"): 0.0,
-                ("b", "d"): 0.3,
-                ("c", "d"): 0.0,
-            },
-        )
-        assert groups == {frozenset({"a", "e"}), frozenset({"b", "c", "d"})}
+        distances = {
+            ("a", "b"): 0.1,
+            ("a", "c"): 0.05,
+            ("a", "d"): 0.05,
+            ("b", "c"): 0.0,
+            ("b", "d"): 0.3,
+            ("c", "d"): 0.0,
+        }
+        _check_all_orders(papers, distances, {frozenset("ae"), frozenset("bcd")})
 
-    def test_pdf_extraction_beats_competing_match_to_publisher_doi_group(self):
-        # The publisher's two DOI copies are uneven matches to the extraction.
-        # A competing record fits their average better but conflicts with the extraction.
+    @pytest.mark.parametrize("with_sibling", [False, True])
+    def test_pdf_extraction_beats_competing_match_to_publisher_doi_group(self, with_sibling):
+        # Two DOI copies are uneven matches to the extraction. A competing
+        # record fits their average better but conflicts with the extraction.
         papers = {
             "a": _paper(title="Contents", source="Index", year=2015),
             "b": _paper(title="Synthetic Optics", source="Wiley", pdf_hash="own", doi="10.1234/optics"),
@@ -746,42 +753,142 @@ class TestGuardedIdJoinAndHeaders:
             "d": _paper(title="Synthetic Optics", source="Crossref", doi="10.1234/optics"),
             "e": _paper(title="Synthetic Optics", source="Index", doi="10.1234/optics"),
         }
-        dataset = PDData(papers, name="test", mode="inference")
-        assert dataset.has_post_cluster_conflict("a", "c")
-        groups = _cluster_with_dists(
-            dataset,
-            {
-                ("a", "b"): 0.25,
-                ("a", "c"): 0.1,
-                ("a", "d"): 0.25,
-                ("a", "e"): 0.25,
-                ("b", "c"): 0.0,
-                ("b", "d"): 0.0,
-                ("b", "e"): 0.0,
-                ("c", "d"): 0.02,
-                ("c", "e"): 0.87,
-                ("d", "e"): 0.0,
-            },
-        )
-        assert groups == {frozenset({"a"}), frozenset({"b", "c", "d", "e"})}
-
-    def test_conflicting_headers_cannot_lose_both_pdf_matches_to_an_anchor_merge(self):
-        # Both DOI pairs close and join each other before either extraction joins.
-        # Reattaching the extractions afterwards would leave one behind.
-        papers = {
-            "a": _paper(title="Synthetic Waves", source="Index", doi="10.1234/waves", pdf_hash="left"),
-            "b": _paper(title="Synthetic Waves", source="Crossref", doi="10.1234/waves"),
-            "c": _paper(title="Synthetic Optics", source="Index", doi="10.1234/optics", pdf_hash="right"),
-            "d": _paper(title="Synthetic Optics", source="Crossref", doi="10.1234/optics"),
-            "x": _paper(title="Proceedings", source="ScienceParsePlus", pdf_hash="left"),
-            "y": _paper(title="Proceedings", source="ScienceParsePlus", pdf_hash="right"),
+        distances = {
+            ("a", "b"): 0.25,
+            ("a", "c"): 0.1,
+            ("a", "d"): 0.25,
+            ("a", "e"): 0.25,
+            ("b", "c"): 0.0,
+            ("b", "d"): 0.0,
+            ("b", "e"): 0.0,
+            ("c", "d"): 0.02,
+            ("c", "e"): 0.87,
+            ("d", "e"): 0.0,
         }
+        if with_sibling:
+            papers["f"] = _paper(title="Synthetic Optics", source="Grobid", pdf_hash="own")
+            distances.update({("a", "f"): 0.1, ("b", "f"): 0.0, ("c", "f"): 0.0})
+        _check_all_orders(papers, distances, {frozenset("a"), frozenset(papers.keys() - {"a"})})
+
+    def test_conflicting_copies_of_one_pdf_keep_the_closer_match(self):
+        papers = {
+            "a": _paper(doi="10.1234/work", pdf_hash="own"),
+            "b": _paper(doi="10.1234/work"),
+            "x": _paper(source="Grobid", source_id="x", pdf_hash="own", allow_merge_distinct_ids=False),
+            "y": _paper(source="Grobid", source_id="y", pdf_hash="own", allow_merge_distinct_ids=False),
+        }
+        distances = {
+            ("a", "b"): 0.0,
+            ("a", "x"): 0.0,
+            ("a", "y"): 0.0,
+            ("b", "x"): 0.1,
+            ("b", "y"): 0.8,
+            ("x", "y"): 0.0,
+        }
+        _check_all_orders(papers, distances, {frozenset("abx"), frozenset("y")})
+
+    @pytest.mark.parametrize("source", ["Index", "MergedPDFExtraction"])
+    @pytest.mark.parametrize("own_id", [False, True])
+    def test_pdf_retry_keeps_nonconflicting_copies_with_the_work(self, source, own_id):
+        # The competing header is close to two real-titled records. Forcing
+        # the PDF match would move those records away from their DOI group.
+        papers = {
+            "a": _paper(doi="10.1234/work", pdf_hash="own"),
+            "b": _paper(doi="10.1234/work"),
+            "x": _paper(title="Contents", source="Grobid", pdf_hash="own"),
+            "y": _paper(title="Contents", source="Index", year=2015),
+            "u": _paper(source=source, pmid="234" if own_id else None),
+            "v": _paper(source=source, pmid="234" if own_id else None),
+        }
+        distances = {(a, b): 0.1 for a, b in combinations("abyuv", 2)}
+        distances.update({("a", "b"): 0.0, ("a", "x"): 0.0, ("y", "u"): 0.01, ("y", "v"): 0.01})
+        distances.update({("x", "b"): 0.7, ("x", "u"): 0.5, ("x", "v"): 0.5, ("x", "y"): 0.1})
         dataset = PDData(papers, name="test", mode="inference")
+        assert not dataset.has_post_cluster_conflict("x", "u")
+        groups = _cluster_with_dists(dataset, distances)
+        if own_id:
+            assert groups == {frozenset("abx"), frozenset("yuv")}
+        else:
+            assert groups == {frozenset("abyuv"), frozenset("x")}
+
+    @pytest.mark.parametrize(
+        "guard",
+        [
+            "require",
+            "disallow",
+            "partial",
+            "container",
+            "ambiguous",
+            "doi",
+            "pmid",
+            "arxiv_id",
+            "singleton",
+            "nonzero",
+            "disallowed_match",
+            "linked_copy",
+            "non_extraction",
+            "separate_anchor",
+        ],
+    )
+    def test_ineligible_pdf_copy_does_not_trigger_a_retry(self, guard):
+        # Isolate refinement: the later ID join could hide an incorrect retry.
+        papers = {
+            "a": _paper(pmid="456", pdf_hash="own"),
+            "b": _paper(pmid="456"),
+            "y": _paper(title="Contents", source="Index", year=2015),
+            "x": _paper(title="Contents", source="Grobid", pdf_hash="own"),
+        }
+        seeds = {"x": {"outside": guard}} if guard in {"require", "disallow"} else None
+        supervision = {("outside", "x"): 0.8} if guard == "partial" else {}
+        if guard == "ambiguous":
+            papers["z"] = _paper(source="Index", pdf_hash="own")
+        elif guard in {"doi", "pmid", "arxiv_id"}:
+            papers["x"][guard] = {"doi": "10.1234/work-copy", "pmid": "123", "arxiv_id": "1234.56789"}[guard]
+        elif guard == "singleton":
+            papers["b"]["pmid"] = None
+        elif guard == "non_extraction":
+            papers["x"]["source"] = "Index"
+        elif guard == "separate_anchor":
+            # The first PMID member joins the competitor, but seed disallows
+            # keep it apart from the actual PDF anchor and its duplicate.
+            papers["a"]["pdf_hash"] = None
+            papers["b"]["pdf_hash"] = "own"
+            papers["z"] = _paper(pmid="456")
+            seeds = {"a": {"b": "disallow", "z": "disallow"}}
+        elif guard == "linked_copy":
+            papers["x"]["source_uris"] = ["https://example.org/copy"]
+            papers["z"] = _paper(title="Contents", source_uris=papers["x"]["source_uris"])
+        dataset = PDData(papers, name="test", mode="inference", cluster_seeds=seeds)
+        if guard == "container":
+            dataset.multi_doi_pdf_hashes.add("own")
         assert dataset.has_post_cluster_conflict("x", "y")
-        distances = {(a, b): 0.05 for a in "ab" for b in "cd"}
-        distances.update({("a", "b"): 0.0, ("c", "d"): 0.0, ("a", "x"): 0.0, ("c", "y"): 0.0})
-        distances.update({("b", "x"): 0.2, ("d", "y"): 0.2, ("x", "y"): 0.1})
-        assert _cluster_with_dists(dataset, distances) == {frozenset("abx"), frozenset("cdy")}
+        # Put the competitor before the copy so it wins the exact tie for a singleton anchor.
+        ids = list(papers)
+        distances = {
+            ("a", "x"): 0.01 if guard == "nonzero" else 0.0,
+            ("b", "x"): LARGE_DISTANCE if guard == "disallowed_match" else 0.9,
+            ("a", "y"): 0.0 if guard == "singleton" else 0.1,
+            ("b", "y"): 0.1,
+        }
+        if guard == "separate_anchor":
+            distances = {
+                ("a", "b"): LARGE_DISTANCE,
+                ("a", "z"): LARGE_DISTANCE,
+                ("a", "y"): 0.1,
+                ("b", "x"): 0.0,
+                ("x", "z"): 0.2,
+            }
+        dists = np.array([distances.get(pair, 0.9) for pair in combinations(ids, 2)])
+        models = []
+
+        def make_model():
+            model = FastCluster(eps=0.5)
+            models.append(model)
+            return model
+
+        labels = _refine_conflicting_clusters(ids, [0] * len(ids), dists, dataset, make_model, supervision)
+        assert labels[ids.index("a")] == labels[ids.index("y")] != labels[ids.index("x")]
+        assert len(models) == 1
 
     @pytest.mark.parametrize("order", list(permutations("abcd")))
     def test_pmid_and_pdf_zero_ties_cannot_rejoin_conflicting_articles(self, order):
