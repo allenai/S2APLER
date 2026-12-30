@@ -1,3 +1,5 @@
+import subprocess
+import sys
 import unittest
 
 from s2apler.eval import b3_precision_recall_fscore
@@ -67,10 +69,31 @@ class TestClusterer(unittest.TestCase):
         self.assertAlmostEqual(size_v_quantity_4, size_v_quantity_3)
 
 
+def test_cluster_metrics_do_not_import_pairwise_dependencies():
+    """Check the first import in a fresh interpreter, independent of test order."""
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import sys
+from s2apler.eval import b3_precision_recall_fscore
+
+assert b3_precision_recall_fscore({"t": [1, 2]}, {"p": [1, 2]})[:3] == (1.0, 1.0, 1.0)
+unexpected = {"shap", "matplotlib.pyplot", "seaborn", "sklearn.metrics"}.intersection(sys.modules)
+assert not unexpected, unexpected
+""",
+        ],
+        check=True,
+        timeout=60,
+    )
+
+
 def test_pairwise_eval_with_shap(tmp_path):
     # shap 0.51 returns one (n, f) array for binary LightGBM models; 0.41 returned one per class.
     import lightgbm as lgb
     import numpy as np
+    from matplotlib import rc_context, rcParams
 
     from s2apler.eval import pairwise_eval
 
@@ -78,6 +101,14 @@ def test_pairwise_eval_with_shap(tmp_path):
     X = rng.random((300, 4))
     y = (X[:, 0] + X[:, 1] > 1).astype(int)
     classifier = lgb.LGBMClassifier(n_estimators=20, random_state=0, verbose=-1).fit(X, y)
-    metrics = pairwise_eval(X, y, classifier, str(tmp_path), "t", ["a", "b", "c", "d"], shap_plot_type="bar")
+    cycle = "cycler(color=['red', 'blue'], linestyle=['--', ':'])"
+    with rc_context({"font.size": 11, "axes.facecolor": "white", "axes.prop_cycle": cycle}):
+        custom_cycle = rcParams["axes.prop_cycle"]
+        metrics = pairwise_eval(X, y, classifier, str(tmp_path), "t", ["a", "b", "c", "d"], shap_plot_type="bar")
+        assert rcParams["axes.prop_cycle"] == custom_cycle
+        assert rcParams["font.size"] == 11
+        assert rcParams["axes.facecolor"] == "white"
     assert 0.5 < metrics["AUROC"] <= 1
+    assert (tmp_path / "t_roc.png").exists()
+    assert (tmp_path / "t_pr.png").exists()
     assert (tmp_path / "t_shap.png").exists()
